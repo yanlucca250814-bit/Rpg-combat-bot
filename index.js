@@ -20,9 +20,10 @@ const DATABASE_URL = process.env.DATABASE_URL;
 const DEAD_ROLE_ID = '1581064537472368831';
 const CEMETERY_CHANNEL_ID = '1581060347685634139';
 
-if (!TOKEN || !CLIENT_ID || !GUILD_ID || !DATABASE_URL) {
-  throw new Error('Configure DISCORD_TOKEN, CLIENT_ID, GUILD_ID e DATABASE_URL no Railway.');
-}
+if (!TOKEN) throw new Error('Falta DISCORD_TOKEN');
+if (!CLIENT_ID) throw new Error('Falta CLIENT_ID');
+if (!GUILD_ID) throw new Error('Falta GUILD_ID');
+if (!DATABASE_URL) throw new Error('Falta DATABASE_URL');
 
 const pool = new Pool({
   connectionString: DATABASE_URL,
