@@ -8,6 +8,7 @@
     "start": "node index.js"
   },
   "dependencies": {
-    "discord.js": "^14.19.3"
+    "discord.js": "^14.19.3",
+    "pg": "^8.16.3"
   }
 }
