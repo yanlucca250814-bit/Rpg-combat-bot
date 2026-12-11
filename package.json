@@ -1,0 +1,13 @@
+
+{
+  "name": "rpg-combat-bot",
+  "version": "1.0.0",
+  "description": "Bot de combate RPG para Discord",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "discord.js": "^14.19.3"
+  }
+}
