@@ -1,4 +1,3 @@
-
 const {
   Client,
   GatewayIntentBits,
@@ -19,6 +18,8 @@ const DATABASE_URL = process.env.DATABASE_URL;
 
 const DEAD_ROLE_ID = '1581064537472368831';
 const CEMETERY_CHANNEL_ID = '1581060347685634139';
+const ADMIN_USER_ID = '1317905202623414363';
+const THIEF_ROLE_ID = '1580965376978718794';
 
 if (!TOKEN) throw new Error('Falta DISCORD_TOKEN');
 if (!CLIENT_ID) throw new Error('Falta CLIENT_ID');
@@ -44,6 +45,12 @@ const BASE_DAMAGE = 10;
 const TURN_TIME = 15000;
 const SALARY_AMOUNT = 50;
 const SALARY_COOLDOWN = 24 * 60 * 60 * 1000;
+
+const XP_PER_WIN = 25;
+const XP_PER_LEVEL = 100;
+
+const ASSAULT_AMOUNT = 25;
+const ASSAULT_FAILURE_LIMIT = 3;
 
 const ITEMS = {
   pocao: {
@@ -75,8 +82,26 @@ async function initDatabase() {
       hp INTEGER NOT NULL DEFAULT 100 CHECK (hp >= 0),
       balance BIGINT NOT NULL DEFAULT 0 CHECK (balance >= 0),
       last_salary_at TIMESTAMPTZ,
-      dead BOOLEAN NOT NULL DEFAULT FALSE
+      dead BOOLEAN NOT NULL DEFAULT FALSE,
+      xp BIGINT NOT NULL DEFAULT 0,
+      level INTEGER NOT NULL DEFAULT 1,
+      assault_failures INTEGER NOT NULL DEFAULT 0
     )
+  `);
+
+  await pool.query(`
+    ALTER TABLE players
+    ADD COLUMN IF NOT EXISTS xp BIGINT NOT NULL DEFAULT 0
+  `);
+
+  await pool.query(`
+    ALTER TABLE players
+    ADD COLUMN IF NOT EXISTS level INTEGER NOT NULL DEFAULT 1
+  `);
+
+  await pool.query(`
+    ALTER TABLE players
+    ADD COLUMN IF NOT EXISTS assault_failures INTEGER NOT NULL DEFAULT 0
   `);
 
   await pool.query(`
@@ -102,7 +127,10 @@ async function getPlayer(userId) {
   await ensurePlayer(userId);
 
   const result = await pool.query(
-    'SELECT user_id, hp, balance, last_salary_at, dead FROM players WHERE user_id = $1',
+    `SELECT user_id, hp, balance, last_salary_at, dead, xp, level,
+            assault_failures
+     FROM players
+     WHERE user_id = $1`,
     [userId]
   );
 
@@ -112,6 +140,91 @@ async function getPlayer(userId) {
 async function getHP(userId) {
   const player = await getPlayer(userId);
   return Number(player.hp);
+}
+
+async function addXP(userId, amount) {
+  if (!Number.isSafeInteger(amount) || amount <= 0) {
+    throw new Error('A quantidade de XP deve ser maior que zero.');
+  }
+
+  await ensurePlayer(userId);
+
+  const result = await pool.query(
+    `UPDATE players
+     SET xp = xp + $2,
+         level = FLOOR((xp + $2)::NUMERIC / $3)::INTEGER + 1
+     WHERE user_id = $1
+     RETURNING xp, level`,
+    [userId, amount, XP_PER_LEVEL]
+  );
+
+  return {
+    xp: Number(result.rows[0].xp),
+    level: Number(result.rows[0].level),
+  };
+}
+
+async function recordAssaultFailure(userId) {
+  await ensurePlayer(userId);
+
+  const result = await pool.query(
+    `UPDATE players
+     SET assault_failures = assault_failures + 1
+     WHERE user_id = $1
+     RETURNING assault_failures`,
+    [userId]
+  );
+
+  return Number(result.rows[0].assault_failures);
+}
+
+async function stealMoney(targetId, amount) {
+  const db = await pool.connect();
+
+  try {
+    await db.query('BEGIN');
+
+    await db.query(
+      'INSERT INTO players (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING',
+      [targetId]
+    );
+
+    const target = await db.query(
+      'SELECT balance FROM players WHERE user_id = $1 FOR UPDATE',
+      [targetId]
+    );
+
+    const balance = Number(target.rows[0].balance);
+
+    if (balance < amount) {
+      await db.query('COMMIT');
+
+      return {
+        success: false,
+        balance,
+      };
+    }
+
+    const result = await db.query(
+      `UPDATE players
+       SET balance = balance - $2
+       WHERE user_id = $1
+       RETURNING balance`,
+      [targetId, amount]
+    );
+
+    await db.query('COMMIT');
+
+    return {
+      success: true,
+      balance: Number(result.rows[0].balance),
+    };
+  } catch (error) {
+    await db.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    db.release();
+  }
 }
 
 async function isDead(guild, userId) {
@@ -253,6 +366,23 @@ async function finishTimeout(combat, phase) {
       BASE_DAMAGE
     );
 
+    let rewardMessage = '';
+
+    if (remaining === 0) {
+      const attackerHP = await getHP(combat.attacker);
+
+      if (attackerHP > 0) {
+        const reward = await addXP(
+          combat.attacker,
+          XP_PER_WIN
+        );
+
+        rewardMessage =
+          `\n🏆 <@${combat.attacker}> venceu e recebeu **${XP_PER_WIN} XP**!` +
+          ` Nível: **${reward.level}**.`;
+      }
+    }
+
     await combat.message.edit({
       content:
         `⏰ O tempo acabou!\n` +
@@ -260,7 +390,8 @@ async function finishTimeout(combat, phase) {
         `❤️ HP restante: **${remaining}/${MAX_HP}**` +
         (remaining === 0
           ? '\n💀 O jogador morreu e recebeu o cargo morto!'
-          : ''),
+          : '') +
+        rewardMessage,
       components: [],
     });
   } catch (error) {
@@ -375,7 +506,6 @@ async function getInventory(userId) {
 
   return result.rows;
 }
-
 
 async function changeItem(userId, targetId, itemId, useNow, guildId) {
   const item = ITEMS[itemId];
@@ -541,6 +671,50 @@ async function transferMoney(fromId, toId, amount) {
   }
 }
 
+async function adminMoney(targetId, action, amount) {
+  if (!Number.isSafeInteger(amount) || amount < 0) {
+    throw new Error('Valor inválido.');
+  }
+
+  await ensurePlayer(targetId);
+
+  let result;
+
+  if (action === 'adicionar') {
+    result = await pool.query(
+      `UPDATE players
+       SET balance = balance + $2
+       WHERE user_id = $1
+       RETURNING balance`,
+      [targetId, amount]
+    );
+  } else if (action === 'retirar') {
+    result = await pool.query(
+      `UPDATE players
+       SET balance = balance - $2
+       WHERE user_id = $1 AND balance >= $2
+       RETURNING balance`,
+      [targetId, amount]
+    );
+  } else if (action === 'definir') {
+    result = await pool.query(
+      `UPDATE players
+       SET balance = $2
+       WHERE user_id = $1
+       RETURNING balance`,
+      [targetId, amount]
+    );
+  } else {
+    throw new Error('Ação inválida.');
+  }
+
+  if (!result.rowCount) {
+    throw new Error('O jogador não tem dinheiro suficiente.');
+  }
+
+  return Number(result.rows[0].balance);
+}
+
 async function claimSalary(userId) {
   await ensurePlayer(userId);
 
@@ -586,6 +760,15 @@ const commands = [
   new SlashCommandBuilder()
     .setName('parry')
     .setDescription('Abre as opções de defesa do combate.'),
+
+  new SlashCommandBuilder()
+    .setName('assaltar')
+    .setDescription('Tenta roubar R$25 de outro jogador.')
+    .addUserOption(o =>
+      o.setName('jogador')
+        .setDescription('Jogador que deseja assaltar.')
+        .setRequired(true)
+    ),
 
   new SlashCommandBuilder()
     .setName('reviver')
@@ -638,6 +821,55 @@ const commands = [
   new SlashCommandBuilder()
     .setName('salario')
     .setDescription('Recebe R$50 a cada 24 horas.'),
+
+  new SlashCommandBuilder()
+    .setName('perfil')
+    .setDescription('Mostra o perfil de um jogador.')
+    .addUserOption(o =>
+      o.setName('jogador')
+        .setDescription('Jogador que deseja consultar.')
+        .setRequired(false)
+    ),
+
+  new SlashCommandBuilder()
+    .setName('xp')
+    .setDescription('Administrador: dá XP a um jogador.')
+    .addUserOption(o =>
+      o.setName('jogador')
+        .setDescription('Quem receberá XP.')
+        .setRequired(true)
+    )
+    .addIntegerOption(o =>
+      o.setName('quantidade')
+        .setDescription('Quantidade de XP.')
+        .setMinValue(1)
+        .setRequired(true)
+    ),
+
+  new SlashCommandBuilder()
+    .setName('adm-dinheiro')
+    .setDescription('Administrador: controla o dinheiro dos jogadores.')
+    .addUserOption(o =>
+      o.setName('jogador')
+        .setDescription('Jogador escolhido.')
+        .setRequired(true)
+    )
+    .addStringOption(o =>
+      o.setName('acao')
+        .setDescription('O que deseja fazer.')
+        .setRequired(true)
+        .addChoices(
+          { name: 'Adicionar', value: 'adicionar' },
+          { name: 'Retirar', value: 'retirar' },
+          { name: 'Definir saldo', value: 'definir' }
+        )
+    )
+    .addIntegerOption(o =>
+      o.setName('valor')
+        .setDescription('Quantidade de dinheiro.')
+        .setMinValue(0)
+        .setRequired(true)
+    ),
 ];
 
 async function registerCommands() {
@@ -655,11 +887,221 @@ client.once('ready', () => {
   console.log(`Bot conectado: ${client.user.tag}`);
 });
 
-
 client.on('interactionCreate', async interaction => {
   try {
     if (interaction.isChatInputCommand()) {
       const actor = interaction.user.id;
+
+      if (interaction.commandName === 'xp') {
+        if (actor !== ADMIN_USER_ID) {
+          return interaction.reply({
+            content: 'Você não tem permissão para usar esse comando.',
+            ephemeral: true,
+          });
+        }
+
+        const target = interaction.options.getUser('jogador');
+        const amount = interaction.options.getInteger('quantidade');
+
+        if (target.bot) {
+          return interaction.reply({
+            content: 'Você não pode dar XP para bots.',
+            ephemeral: true,
+          });
+        }
+
+        const player = await addXP(target.id, amount);
+
+        return interaction.reply({
+          content:
+            `✨ Você deu **${amount} XP** para <@${target.id}>!\n` +
+            `⭐ XP total: **${player.xp}**\n` +
+            `🏆 Nível atual: **${player.level}**`,
+        });
+      }
+
+      if (interaction.commandName === 'adm-dinheiro') {
+        if (actor !== ADMIN_USER_ID) {
+          return interaction.reply({
+            content: 'Você não tem permissão para usar esse comando.',
+            ephemeral: true,
+          });
+        }
+
+        const target = interaction.options.getUser('jogador');
+        const action = interaction.options.getString('acao');
+        const amount = interaction.options.getInteger('valor');
+
+        if (target.bot) {
+          return interaction.reply({
+            content: 'Você não pode alterar o saldo de bots.',
+            ephemeral: true,
+          });
+        }
+
+        if (action !== 'definir' && amount === 0) {
+          return interaction.reply({
+            content: 'O valor precisa ser maior que zero.',
+            ephemeral: true,
+          });
+        }
+
+        const balance = await adminMoney(target.id, action, amount);
+
+        return interaction.reply({
+          content:
+            `💰 Saldo de <@${target.id}> atualizado!\n` +
+            `Ação: **${action}**\n` +
+            `Valor: **R$${amount}**\n` +
+            `Saldo atual: **R$${balance}**`,
+        });
+      }
+
+      if (interaction.commandName === 'assaltar') {
+        const target = interaction.options.getUser('jogador');
+
+        if (target.bot || target.id === actor) {
+          return interaction.reply({
+            content: 'Você precisa escolher outro jogador válido.',
+            ephemeral: true,
+          });
+        }
+
+        if (await isDead(interaction.guild, actor)) {
+          return interaction.reply({
+            content: 'Jogadores mortos não podem assaltar.',
+            ephemeral: true,
+          });
+        }
+
+        if (playersInCombat.has(actor)) {
+          return interaction.reply({
+            content: 'Você não pode assaltar enquanto estiver em combate.',
+            ephemeral: true,
+          });
+        }
+
+        if (playersInCombat.has(target.id)) {
+          return interaction.reply({
+            content: 'Você não pode assaltar alguém que está em combate.',
+            ephemeral: true,
+          });
+        }
+
+        if (await isDead(interaction.guild, target.id)) {
+          return interaction.reply({
+            content: 'Você não pode assaltar um jogador morto.',
+            ephemeral: true,
+          });
+        }
+
+        const success = Math.random() < 0.5;
+
+        if (success) {
+          const result = await stealMoney(
+            target.id,
+            ASSAULT_AMOUNT
+          );
+
+          if (!result.success) {
+            return interaction.reply({
+              content:
+                `⚠️ Você conseguiu realizar o assalto, mas <@${target.id}> ` +
+                `não tem R$${ASSAULT_AMOUNT} disponíveis para roubar.`,
+              ephemeral: true,
+            });
+          }
+
+          await ensurePlayer(actor);
+
+          await pool.query(
+            'UPDATE players SET balance = balance + $2 WHERE user_id = $1',
+            [actor, ASSAULT_AMOUNT]
+          );
+
+          const thief = await getPlayer(actor);
+
+          return interaction.reply({
+            content:
+              `💰 Você conseguiu assaltar <@${target.id}>!\n` +
+              `Você roubou **R$${ASSAULT_AMOUNT}**.\n` +
+              `Seu saldo agora é **R$${Number(thief.balance)}**.`,
+            ephemeral: true,
+          });
+        }
+
+        const failures = await recordAssaultFailure(actor);
+
+        let punishmentMessage = '';
+
+        if (failures >= ASSAULT_FAILURE_LIMIT) {
+          try {
+            const member = await interaction.guild.members.fetch(actor);
+
+            if (!member.roles.cache.has(THIEF_ROLE_ID)) {
+              await member.roles.add(
+                THIEF_ROLE_ID,
+                'Falhou em três tentativas de assalto'
+              );
+            }
+
+            punishmentMessage =
+              `\n🚔 <@${actor}> falhou ${failures} vezes e recebeu o cargo <@&${THIEF_ROLE_ID}> como punição!`;
+          } catch (error) {
+            console.error('Erro ao aplicar cargo ladrão:', error);
+
+            punishmentMessage =
+              '\n⚠️ Você atingiu três falhas, mas não foi possível aplicar o cargo ladrão. Avise um administrador.';
+          }
+        }
+
+        return interaction.reply({
+          content:
+            `🚨 <@${actor}> tentou assaltar <@${target.id}>, mas falhou!\n` +
+            `❌ Tentativas fracassadas acumuladas: **${failures}/${ASSAULT_FAILURE_LIMIT}**.` +
+            punishmentMessage,
+        });
+      }
+
+      if (interaction.commandName === 'perfil') {
+        await interaction.deferReply();
+
+        const target =
+          interaction.options.getUser('jogador') || interaction.user;
+
+        if (target.bot) {
+          return interaction.editReply({
+            content: 'Perfis de bots não estão disponíveis.',
+          });
+        }
+
+        const [player, member] = await Promise.all([
+          getPlayer(target.id),
+          interaction.guild.members.fetch(target.id),
+        ]);
+
+        const roles = member.roles.cache
+          .filter(role => role.id !== interaction.guild.id)
+          .sort((a, b) => b.position - a.position)
+          .map(role => `<@&${role.id}>`);
+
+        const roleText = roles.length
+          ? roles.join(', ')
+          : 'Nenhum cargo';
+
+        return interaction.editReply({
+          content:
+            `👤 **PERFIL DE ${target.username}**\n\n` +
+            `🏆 **Nível:** ${Number(player.level)}\n` +
+            `⭐ **XP:** ${Number(player.xp)}\n` +
+            `❤️ **Vida:** ${Number(player.hp)}/${MAX_HP} HP\n` +
+            `💰 **Dinheiro:** R$${Number(player.balance)}\n` +
+            `🎖️ **Cargos:** ${roleText}\n` +
+            (player.dead || Number(player.hp) <= 0
+              ? '💀 **Status:** Morto'
+              : '🟢 **Status:** Vivo'),
+        });
+      }
 
       if (interaction.commandName === 'fight') {
         const target = interaction.options.getUser('alvo');
@@ -746,6 +1188,13 @@ client.on('interactionCreate', async interaction => {
         if (combat.defender !== actor) {
           return interaction.reply({
             content: 'Somente o jogador atacado pode se defender.',
+            ephemeral: true,
+          });
+        }
+
+        if (isStunned(actor)) {
+          return interaction.reply({
+            content: '💫 Você está atordoado e não pode usar /parry.',
             ephemeral: true,
           });
         }
@@ -870,7 +1319,9 @@ client.on('interactionCreate', async interaction => {
             content:
               `🎒 **Seu inventário**\n${lines}\n\n` +
               `❤️ HP: **${Number(player.hp)}/${MAX_HP}**\n` +
-              `💰 Saldo: **R$${Number(player.balance)}**`,
+              `💰 Saldo: **R$${Number(player.balance)}**\n` +
+              `⭐ XP: **${Number(player.xp)}**\n` +
+              `🏆 Nível: **${Number(player.level)}**`,
             ephemeral: true,
           });
         }
@@ -1021,6 +1472,13 @@ client.on('interactionCreate', async interaction => {
         });
       }
 
+      if (defense === 'parry' && isStunned(interaction.user.id)) {
+        return interaction.reply({
+          content: '💫 Você está atordoado e não pode usar Parry.',
+          ephemeral: true,
+        });
+      }
+
       combat.phase = 'resolving';
       clearTimeout(combat.timer);
 
@@ -1093,12 +1551,30 @@ client.on('interactionCreate', async interaction => {
           getHP(attacker),
         ]);
 
+        let xpWinnerMessage = '';
+
+        if (defenderHP === 0 && attackerHP > 0) {
+          const reward = await addXP(attacker, XP_PER_WIN);
+
+          xpWinnerMessage =
+            `\n🏆 <@${attacker}> venceu e recebeu **${XP_PER_WIN} XP**!` +
+            ` Nível: **${reward.level}**.`;
+        } else if (attackerHP === 0 && defenderHP > 0) {
+          const reward = await addXP(defender, XP_PER_WIN);
+
+          xpWinnerMessage =
+            `\n🏆 <@${defender}> venceu e recebeu **${XP_PER_WIN} XP**!` +
+            ` Nível: **${reward.level}**.`;
+        }
+
         result +=
           `\n\n❤️ <@${defender}>: **${defenderHP}/${MAX_HP} HP**` +
           `\n❤️ <@${attacker}>: **${attackerHP}/${MAX_HP} HP**`;
 
+        result += xpWinnerMessage;
+
         if (stunnedAttacker) {
-          result += '\n💫 O atacante ficou atordoado por 30 segundos!';
+          result += '\n💫 O atacante ficou atordoado por 30 segundos e não poderá usar Parry!';
         }
 
         if (defenderHP === 0) {
@@ -1135,6 +1611,14 @@ client.on('interactionCreate', async interaction => {
       await interaction.reply({
         content: error.message || 'Ocorreu um erro ao executar essa ação.',
         ephemeral: true,
+      }).catch(() => {});
+    } else if (
+      interaction.isRepliable() &&
+      interaction.deferred &&
+      !interaction.replied
+    ) {
+      await interaction.editReply({
+        content: error.message || 'Ocorreu um erro ao executar essa ação.',
       }).catch(() => {});
     }
   }
