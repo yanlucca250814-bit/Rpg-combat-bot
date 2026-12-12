@@ -784,6 +784,35 @@ async function updateAssassinContractMessage(channelId, messageId, content) {
   }
 }
 
+async function processExpiredAssassinContracts() {
+  const result = await pool.query(
+    `SELECT id FROM assassin_contracts
+     WHERE status = 'active' AND deadline <= NOW()
+     ORDER BY deadline ASC
+     LIMIT 50`
+  );
+
+  for (const row of result.rows) {
+    try {
+      const settled = await settleExpiredAssassinContract(String(row.id));
+      if (settled) {
+        console.log(`Contrato ${row.id} expirou. Penalidade: R$${settled.penalty}.`);
+        await updateAssassinContractMessage(
+          settled.channelId,
+          settled.messageId,
+          `⌛ **CONTRATO EXPIRADO!**\n\n` +
+          `O prazo acabou antes da eliminação.\n` +
+          `💰 O contratante recebeu o reembolso de R$${settled.price}.\n` +
+          `🚔 O assassino perdeu **R$${settled.penalty}** como penalidade.`
+        );
+      }
+    } catch (error) {
+      console.error(`Erro ao expirar contrato ${row.id}:`, error);
+    }
+  }
+}
+
+
 async function markDead(guildId, userId, killerId = null) {
   const update = await pool.query(
     `UPDATE players SET hp = 0, dead = TRUE
