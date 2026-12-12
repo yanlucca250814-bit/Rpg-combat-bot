@@ -23,6 +23,15 @@ const ADMIN_USER_IDS = [
   '1249465423036944478',
 ];
 const THIEF_ROLE_ID = '1580965376978718794';
+const ROUBAR_CHANNEL_ID = '1580947666718818366';
+const HOSPEDAGEM_CHANNEL_ID = '1580959374883557467';
+const LANCHONETE_CHANNEL_ID = '1580952420635246794';
+const BEBIDA_CHANNEL_ID = '1580951800486559966';
+const BOSS_MAX_HP = 500;
+const BOSS_DAMAGE = 10;
+let santaBoss = null;
+let robberyEventEndsAt = 0;
+let robberyEventTimer = null;
 
 if (!TOKEN) throw new Error('Falta DISCORD_TOKEN');
 if (!CLIENT_ID) throw new Error('Falta CLIENT_ID');
@@ -87,11 +96,19 @@ const ITEMS = {
     amount: 30,
   },
   bomba: {
-    name: 'Bomba',
-    price: 40,
-    description: 'Causa 20 de dano.',
-    type: 'damage',
-    amount: 20,
+    name: 'Bomba', price: 40, description: 'Causa 20 de dano.', type: 'damage', amount: 20,
+  },
+  bengala: {
+    name: 'Bengala doce', price: 500, description: 'Use 10 para invocar o Papai Noel.', type: 'special', amount: 0,
+  },
+  bengala_afiada: {
+    name: 'Bengala afiada', price: 0, description: 'Arma especial: causa 20 de dano.', type: 'weapon', amount: 20,
+  },
+  doce: {
+    name: 'Doce', price: 0, description: 'Recupera 10 HP.', type: 'heal', amount: 10,
+  },
+  gorro: {
+    name: 'Gorro do Papai Noel', price: 0, description: 'Reduz em 30% o dano recebido permanentemente.', type: 'defense', amount: 30,
   },
 };
 
@@ -179,6 +196,25 @@ async function initDatabase() {
     WHERE status = 'active'
   `);
 
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS safe_rooms (
+      user_id TEXT PRIMARY KEY REFERENCES players(user_id) ON DELETE CASCADE,
+      entered_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS damage_buffs (
+      user_id TEXT PRIMARY KEY REFERENCES players(user_id) ON DELETE CASCADE,
+      expires_at TIMESTAMPTZ NOT NULL
+    )
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS player_cosmetics (
+      user_id TEXT PRIMARY KEY REFERENCES players(user_id) ON DELETE CASCADE,
+      santa_hat BOOLEAN NOT NULL DEFAULT FALSE
+    )
+  `);
+
   console.log('Banco de dados preparado.');
 }
 
@@ -200,8 +236,7 @@ async function getPlayer(userId) {
   );
 
   return result.rows[0];
-}
-
+  }
 async function getHP(userId) {
   const player = await getPlayer(userId);
   return Number(player.hp);
@@ -373,7 +408,7 @@ async function createAssassinContract(guildId, requesterId, targetId, price) {
       throw new Error(`Saldo insuficiente. O contrato custa R$${price}.`);
     }
 
-      const existing = await db.query(
+    const existing = await db.query(
       `SELECT id FROM assassin_contracts
        WHERE guild_id = $1 AND target_id = $2
          AND status IN ('pending', 'active')
@@ -449,7 +484,6 @@ async function refundPendingAssassinContract(contractId) {
     db.release();
   }
 }
-
 async function acceptAssassinContract(contractId, assassinId) {
   const db = await pool.connect();
 
@@ -483,10 +517,12 @@ async function acceptAssassinContract(contractId, assassinId) {
         `UPDATE assassin_contracts SET status = 'cancelled' WHERE id = $1`,
         [contractId]
       );
+
       await db.query(
         `UPDATE players SET balance = balance + $2 WHERE user_id = $1`,
         [contract.requester_id, Number(contract.price)]
       );
+
       await db.query('COMMIT');
       return { cancelled: true };
     }
@@ -507,7 +543,13 @@ async function acceptAssassinContract(contractId, assassinId) {
     }
 
     await db.query('COMMIT');
-    return { cancelled: false, deadline: updated.rows[0].deadline, targetId: contract.target_id, price: Number(contract.price) };
+
+    return {
+      cancelled: false,
+      deadline: updated.rows[0].deadline,
+      targetId: contract.target_id,
+      price: Number(contract.price),
+    };
   } catch (error) {
     await db.query('ROLLBACK').catch(() => {});
     throw error;
@@ -559,12 +601,16 @@ async function settleExpiredAssassinContract(contractId) {
     const price = Number(contract.price);
     const penalty = Math.floor(price / 2);
 
-    await lockContractPlayers(db, [contract.requester_id, contract.assassin_id]);
+    await lockContractPlayers(db, [
+      contract.requester_id,
+      contract.assassin_id,
+    ]);
 
     const assassin = await db.query(
       'SELECT balance FROM players WHERE user_id = $1',
       [contract.assassin_id]
     );
+
     const available = Number(assassin.rows[0].balance);
     const actualPenalty = Math.min(available, penalty);
 
@@ -586,6 +632,7 @@ async function settleExpiredAssassinContract(contractId) {
     );
 
     await db.query('COMMIT');
+
     return {
       price,
       penalty: actualPenalty,
@@ -602,7 +649,11 @@ async function settleExpiredAssassinContract(contractId) {
   }
 }
 
-async function resolveAssassinContractOnDeath(guildId, targetId, killerId = null) {
+async function resolveAssassinContractOnDeath(
+  guildId,
+  targetId,
+  killerId = null
+) {
   const db = await pool.connect();
 
   try {
@@ -628,15 +679,19 @@ async function resolveAssassinContractOnDeath(guildId, targetId, killerId = null
 
     if (contract.status === 'pending') {
       await lockContractPlayers(db, [contract.requester_id]);
+
       await db.query(
         `UPDATE players SET balance = balance + $2 WHERE user_id = $1`,
         [contract.requester_id, price]
       );
+
       await db.query(
         `UPDATE assassin_contracts SET status = 'cancelled' WHERE id = $1`,
         [contract.id]
       );
+
       await db.query('COMMIT');
+
       return {
         status: 'cancelled',
         requesterId: contract.requester_id,
@@ -646,25 +701,39 @@ async function resolveAssassinContractOnDeath(guildId, targetId, killerId = null
       };
     }
 
-    const expired = contract.deadline && new Date(contract.deadline).getTime() <= Date.now();
+    const expired =
+      contract.deadline &&
+      new Date(contract.deadline).getTime() <= Date.now();
 
     if (expired) {
       await db.query('ROLLBACK');
+
       const settled = await settleExpiredAssassinContract(contract.id);
-      return settled ? { status: 'expired', ...settled } : null;
+
+      return settled
+        ? { status: 'expired', ...settled }
+        : null;
     }
 
-    if (killerId && killerId === contract.assassin_id && killerId !== targetId) {
+    if (
+      killerId &&
+      killerId === contract.assassin_id &&
+      killerId !== targetId
+    ) {
       await lockContractPlayers(db, [contract.assassin_id]);
+
       await db.query(
         `UPDATE players SET balance = balance + $2 WHERE user_id = $1`,
         [contract.assassin_id, price]
       );
+
       await db.query(
         `UPDATE assassin_contracts SET status = 'success' WHERE id = $1`,
         [contract.id]
       );
+
       await db.query('COMMIT');
+
       return {
         status: 'success',
         assassinId: contract.assassin_id,
@@ -675,15 +744,19 @@ async function resolveAssassinContractOnDeath(guildId, targetId, killerId = null
     }
 
     await lockContractPlayers(db, [contract.requester_id]);
+
     await db.query(
       `UPDATE players SET balance = balance + $2 WHERE user_id = $1`,
       [contract.requester_id, price]
     );
+
     await db.query(
       `UPDATE assassin_contracts SET status = 'cancelled' WHERE id = $1`,
       [contract.id]
     );
+
     await db.query('COMMIT');
+
     return {
       status: 'cancelled',
       requesterId: contract.requester_id,
@@ -697,36 +770,7 @@ async function resolveAssassinContractOnDeath(guildId, targetId, killerId = null
   } finally {
     db.release();
   }
-}
-
-async function processExpiredAssassinContracts() {
-  const result = await pool.query(
-    `SELECT id FROM assassin_contracts
-     WHERE status = 'active' AND deadline <= NOW()
-     ORDER BY deadline ASC
-     LIMIT 50`
-  );
-
-  for (const row of result.rows) {
-    try {
-      const settled = await settleExpiredAssassinContract(String(row.id));
-      if (settled) {
-        console.log(`Contrato ${row.id} expirou. Penalidade: R$${settled.penalty}.`);
-        await updateAssassinContractMessage(
-          settled.channelId,
-          settled.messageId,
-          `⌛ **CONTRATO EXPIRADO!**\n\n` +
-          `O prazo acabou antes da eliminação.\n` +
-          `💰 O contratante recebeu o reembolso de R$${settled.price}.\n` +
-          `🚔 O assassino perdeu **R$${settled.penalty}** como penalidade.`
-        );
       }
-    } catch (error) {
-      console.error(`Erro ao expirar contrato ${row.id}:`, error);
-    }
-  }
-}
-
 async function updateAssassinContractMessage(channelId, messageId, content) {
   if (!channelId || !messageId) return;
 
@@ -815,13 +859,45 @@ async function markDead(guildId, userId, killerId = null) {
   }
 }
 
+async function isHoused(userId) {
+  const r = await pool.query('SELECT 1 FROM safe_rooms WHERE user_id = $1', [userId]);
+  return r.rowCount > 0;
+}
+
+async function getOutgoingDamage(userId, amount) {
+  const weapon = await pool.query(
+    `SELECT quantity FROM inventory WHERE user_id=$1 AND item_id='bengala_afiada'`,
+    [userId]
+  );
+  const weaponMultiplier = weapon.rowCount && Number(weapon.rows[0].quantity) > 0 ? 2 : 1;
+  return Math.max(1, Math.floor(Number(amount) * weaponMultiplier * await getDamageMultiplier(userId)));
+}
+
+async function getDamageMultiplier(userId) {
+  if (!userId) return 1;
+  const r = await pool.query('SELECT expires_at FROM damage_buffs WHERE user_id = $1', [userId]);
+  if (!r.rowCount) return 1;
+  if (new Date(r.rows[0].expires_at).getTime() <= Date.now()) {
+    await pool.query('DELETE FROM damage_buffs WHERE user_id = $1', [userId]);
+    return 1;
+  }
+  return 1.5;
+}
+
+async function hasSantaHat(userId) {
+  const r = await pool.query('SELECT santa_hat FROM player_cosmetics WHERE user_id = $1', [userId]);
+  return !!r.rows[0]?.santa_hat;
+}
+
 async function takeDamage(guildId, userId, amount, killerId = null) {
   await ensurePlayer(userId);
+  if (await isHoused(userId)) return getHP(userId);
 
+  let finalAmount = Math.max(0, Math.floor(Number(amount) * (await hasSantaHat(userId) ? 0.7 : 1)));
   const result = await pool.query(
     `UPDATE players SET hp = GREATEST(0, hp - $2)
      WHERE user_id = $1 RETURNING hp`,
-    [userId, amount]
+    [userId, finalAmount]
   );
 
   const remaining = Number(result.rows[0].hp);
@@ -846,6 +922,43 @@ async function healPlayer(userId, amount) {
   }
 
   return Number(result.rows[0].hp);
+}
+
+async function attackSantaBoss(interaction, userId) {
+  if (!santaBoss || santaBoss.hp <= 0) {
+    throw new Error('Não existe um Papai Noel ativo. Use 10 bengalas doces para invocá-lo.');
+  }
+  if (await isDead(interaction.guild, userId)) throw new Error('Jogadores mortos não podem atacar o boss.');
+  if (await isHoused(userId)) throw new Error('Você está hospedado e não pode atacar. Use /sair primeiro.');
+  const inv = await pool.query('SELECT quantity FROM inventory WHERE user_id=$1 AND item_id=$2', [userId, 'bengala_afiada']);
+  const weaponDamage = inv.rowCount && Number(inv.rows[0].quantity) > 0 ? 20 : BOSS_DAMAGE;
+  const damage = Math.max(1, Math.floor(weaponDamage * await getDamageMultiplier(userId)));
+  santaBoss.hp = Math.max(0, santaBoss.hp - damage);
+  santaBoss.lastHit = userId;
+  if (santaBoss.hp > 0) {
+    return interaction.reply({ content: `🎅 <@${userId}> atacou o Papai Noel e causou **${damage} de dano**!
+❤️ Boss: **${santaBoss.hp}/${BOSS_MAX_HP} HP**.` });
+  }
+  const winner = userId;
+  const roll = Math.random() * 100;
+  let rewardText = '';
+  if (roll < 50) {
+    await pool.query('UPDATE players SET balance=balance+2500 WHERE user_id=$1', [winner]);
+    rewardText = '💰 **R$2.500**';
+  } else if (roll < 75) {
+    await pool.query(`INSERT INTO inventory(user_id,item_id,quantity) VALUES($1,'bengala_afiada',1) ON CONFLICT(user_id,item_id) DO UPDATE SET quantity=inventory.quantity+1`, [winner]);
+    rewardText = '🗡️ **Bengala afiada** (20 de dano)';
+  } else if (roll < 95) {
+    await pool.query(`INSERT INTO inventory(user_id,item_id,quantity) VALUES($1,'doce',100) ON CONFLICT(user_id,item_id) DO UPDATE SET quantity=inventory.quantity+100`, [winner]);
+    rewardText = '🍬 **100 doces** (cada um cura 10 HP)';
+  } else {
+    await pool.query(`INSERT INTO player_cosmetics(user_id,santa_hat) VALUES($1,TRUE) ON CONFLICT(user_id) DO UPDATE SET santa_hat=TRUE`, [winner]);
+    rewardText = '🎅 **Gorro permanente** (reduz 30% do dano recebido)';
+  }
+  santaBoss = null;
+  return interaction.reply({ content: `🎉 **PAPAI NOEL DERROTADO!**
+⚔️ Último golpe: <@${winner}>.
+🏆 Recompensa: ${rewardText}` });
 }
 
 function isStunned(userId) {
@@ -884,7 +997,7 @@ async function finishTimeout(combat, phase) {
     const remaining = await takeDamage(
       combat.guildId,
       combat.defender,
-      BASE_DAMAGE,
+      await getOutgoingDamage(combat.attacker, BASE_DAMAGE),
       combat.attacker
     );
 
@@ -944,12 +1057,7 @@ function defenseButtons(id) {
         .setStyle(ButtonStyle.Secondary)
     ),
   ];
-}
-
-/* =========================
-   LOJA E INVENTÁRIO
-========================= */
-
+    }
 function shopButtons() {
   return [
     new ActionRowBuilder().addComponents(
@@ -962,6 +1070,9 @@ function shopButtons() {
         .setCustomId('loja:comprar:bomba')
         .setLabel('Bomba — R$40')
         .setStyle(ButtonStyle.Danger)
+    ),
+    new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId('loja:comprar:bengala').setLabel('Bengala doce — R$500').setStyle(ButtonStyle.Primary)
     ),
   ];
 }
@@ -1054,23 +1165,25 @@ async function changeItem(userId, targetId, itemId, useNow, guildId) {
     }
 
     if (useNow) {
+      if (item.type !== 'heal' && item.type !== 'defense' && await isHoused(targetId)) {
+        throw new Error('Esse jogador está hospedado e não pode receber dano.');
+      }
       const target = await db.query(
         'SELECT hp, dead FROM players WHERE user_id = $1 FOR UPDATE',
         [targetId]
       );
-
       if (target.rows[0].dead || Number(target.rows[0].hp) <= 0) {
         throw new Error('Esse jogador está morto e não pode receber o item.');
       }
 
-      newHP = item.type === 'heal'
-        ? Math.min(MAX_HP, Number(target.rows[0].hp) + item.amount)
-        : Math.max(0, Number(target.rows[0].hp) - item.amount);
-
-      await db.query(
-        'UPDATE players SET hp = $2 WHERE user_id = $1',
-        [targetId, newHP]
-      );
+      if (item.type === 'defense') {
+        await db.query(`INSERT INTO player_cosmetics(user_id,santa_hat) VALUES($1,TRUE) ON CONFLICT(user_id) DO UPDATE SET santa_hat=TRUE`, [targetId]);
+      } else {
+        newHP = item.type === 'heal'
+          ? Math.min(MAX_HP, Number(target.rows[0].hp) + item.amount)
+          : Math.max(0, Number(target.rows[0].hp) - item.amount);
+        await db.query('UPDATE players SET hp = $2 WHERE user_id = $1', [targetId, newHP]);
+      }
     } else {
       if (userId === targetId) {
         throw new Error('Escolha outra pessoa para receber o item.');
@@ -1105,7 +1218,7 @@ async function changeItem(userId, targetId, itemId, useNow, guildId) {
     db.release();
   }
 
-  if (useNow && item.type === 'damage' && newHP === 0) {
+  if (useNow && ['damage', 'weapon'].includes(item.type) && newHP === 0) {
     await markDead(guildId, targetId, userId === targetId ? null : userId);
   }
 
@@ -1235,8 +1348,7 @@ async function claimSalary(userId) {
   }
 
   return Number(result.rows[0].balance);
-}
-
+  }
 /* =========================
    BUCKSHOT
 ========================= */
@@ -1602,7 +1714,6 @@ async function shootBuckshot(game, shooterId, targetType, manualFive = false) {
     components: buckshotButtons(game),
   });
 }
-
 /* =========================
    COMANDOS SLASH
 ========================= */
@@ -1610,11 +1721,11 @@ async function shootBuckshot(game, shooterId, targetType, manualFive = false) {
 const commands = [
   new SlashCommandBuilder()
     .setName('fight')
-    .setDescription('Ataca um jogador.')
+    .setDescription('Ataca um jogador ou o boss Papai Noel.')
     .addUserOption(o =>
       o.setName('alvo')
-        .setDescription('Jogador que será atacado.')
-        .setRequired(true)
+        .setDescription('Jogador que será atacado (deixe vazio para atacar o boss).')
+        .setRequired(false)
     ),
 
   new SlashCommandBuilder()
@@ -1666,7 +1777,11 @@ const commands = [
         .setDescription('Item que deseja usar ou entregar.')
         .addChoices(
           { name: 'Poção de cura', value: 'pocao' },
-          { name: 'Bomba', value: 'bomba' }
+          { name: 'Bomba', value: 'bomba' },
+          { name: 'Bengala doce', value: 'bengala' },
+          { name: 'Doce', value: 'doce' },
+          { name: 'Bengala afiada', value: 'bengala_afiada' },
+          { name: 'Gorro do Papai Noel', value: 'gorro' }
         )
     )
     .addUserOption(o =>
@@ -1757,6 +1872,19 @@ const commands = [
         .setMinValue(0)
         .setRequired(true)
     ),
+
+  new SlashCommandBuilder().setName('invocar-papai-noel').setDescription('Gasta 10 bengalas doces para invocar o Papai Noel.'),
+  new SlashCommandBuilder().setName('lanchar').setDescription('Paga R$100 e recupera 50 HP.'),
+  new SlashCommandBuilder().setName('beber').setDescription('Paga R$300 e aumenta seu dano em 50% por 3 horas.'),
+  new SlashCommandBuilder().setName('se-hospedar').setDescription('Paga R$100 para ficar protegido na hospedagem.'),
+  new SlashCommandBuilder().setName('sair').setDescription('Sai da hospedagem e volta a poder lutar.'),
+  new SlashCommandBuilder().setName('roubar').setDescription('Participa do evento de roubo de móveis.'),
+  new SlashCommandBuilder().setName('item').setDescription('Administrador: entrega itens a um jogador.')
+    .addUserOption(o => o.setName('jogador').setDescription('Quem receberá o item.').setRequired(true))
+    .addStringOption(o => o.setName('item').setDescription('Item para entregar.').setRequired(true).addChoices(
+      {name:'Poção de cura',value:'pocao'},{name:'Bomba',value:'bomba'},{name:'Bengala doce',value:'bengala'},
+      {name:'Bengala afiada',value:'bengala_afiada'},{name:'Doce',value:'doce'},{name:'Gorro',value:'gorro'}))
+    .addIntegerOption(o => o.setName('quantidade').setDescription('Quantidade.').setMinValue(1).setMaxValue(10000).setRequired(true)),
 ];
 
 async function registerCommands() {
@@ -1778,10 +1906,27 @@ client.once('ready', () => {
   );
 
   setInterval(() => {
-    processExpiredAssassinContracts().catch(error =>
-      console.error('Erro ao verificar contratos expirados:', error)
-    );
+    processExpiredAssassinContracts().catch(error => console.error('Erro ao verificar contratos expirados:', error));
   }, 15000);
+
+  setInterval(async () => {
+    try {
+      const channel = await client.channels.fetch(ROUBAR_CHANNEL_ID);
+      if (!channel?.isTextBased()) return;
+
+      robberyEventEndsAt = Date.now() + 60000;
+
+      await channel.send('🚨 **O EVENTO DE ROUBO COMEÇOU!** Use /roubar neste canal. Você tem 1 minuto!');
+
+      if (robberyEventTimer) clearTimeout(robberyEventTimer);
+
+      robberyEventTimer = setTimeout(() => {
+        robberyEventEndsAt = 0;
+      }, 60000);
+    } catch (error) {
+      console.error('Erro ao iniciar evento de roubo:', error);
+    }
+  }, 2 * 60 * 60 * 1000);
 });
 
 /* =========================
@@ -1857,8 +2002,7 @@ client.on('interactionCreate', async interaction => {
             `Saldo atual: **R$${balance}**`,
         });
       }
-
-      if (interaction.commandName === 'buckshot') {
+            if (interaction.commandName === 'buckshot') {
         const target = interaction.options.getUser('jogador');
         const amount = interaction.options.getInteger('valor');
 
@@ -1873,8 +2017,7 @@ client.on('interactionCreate', async interaction => {
           await isDead(interaction.guild, actor) ||
           await isDead(interaction.guild, target.id)
         ) {
-
-                  return interaction.reply({
+          return interaction.reply({
             content: 'Jogadores mortos não podem jogar Buckshot.',
             ephemeral: true,
           });
@@ -2083,7 +2226,26 @@ client.on('interactionCreate', async interaction => {
 
       if (interaction.commandName === 'fight') {
         const target = interaction.options.getUser('alvo');
+
+        if (!target) {
+          try {
+            return await attackSantaBoss(interaction, actor);
+          } catch (error) {
+            return interaction.reply({
+              content: error.message,
+              ephemeral: true,
+            });
+          }
+        }
+
         const defender = target.id;
+
+        if (await isHoused(actor) || await isHoused(defender)) {
+          return interaction.reply({
+            content: 'Um dos jogadores está hospedado e não pode participar de combates.',
+            ephemeral: true,
+          });
+        }
 
         if (target.bot || actor === defender) {
           return interaction.reply({
@@ -2120,8 +2282,7 @@ client.on('interactionCreate', async interaction => {
             ephemeral: true,
           });
         }
-
-        const id = String(nextCombatId++);
+                const id = String(nextCombatId++);
 
         const combat = {
           id,
@@ -2250,7 +2411,7 @@ client.on('interactionCreate', async interaction => {
           [target.id]
         );
 
-              if (targetMember.roles.cache.has(DEAD_ROLE_ID)) {
+        if (targetMember.roles.cache.has(DEAD_ROLE_ID)) {
           await targetMember.roles.remove(
             DEAD_ROLE_ID,
             'Jogador foi revivido'
@@ -2272,6 +2433,7 @@ client.on('interactionCreate', async interaction => {
             `🛒 **LOJA RPG**\n\n` +
             `🧪 **Poção de cura — R$50**\n${ITEMS.pocao.description}\n\n` +
             `💣 **Bomba — R$40**\n${ITEMS.bomba.description}\n\n` +
+            `🍬 **Bengala doce — R$500**\nUse 10 para invocar o Papai Noel.\n\n` +
             `💰 Seu saldo: **R$${Number(player.balance)}**\n` +
             'Escolha um item para comprar:',
           components: shopButtons(),
@@ -2334,9 +2496,11 @@ client.on('interactionCreate', async interaction => {
 
           const item = ITEMS[itemId];
 
-          const effect = item.type === 'heal'
-            ? `❤️ HP de <@${targetId}>: **${hpNow}/${MAX_HP}**.`
-            : `💥 <@${targetId}> recebeu ${item.amount} de dano. ❤️ HP: **${hpNow}/${MAX_HP}**.`;
+          const effect = item.type === 'defense'
+            ? `🎅 <@${targetId}> agora possui o gorro permanente e recebe 30% menos dano.`
+            : item.type === 'heal'
+              ? `❤️ HP de <@${targetId}>: **${hpNow}/${MAX_HP}**.`
+              : `💥 <@${targetId}> recebeu ${item.amount} de dano. ❤️ HP: **${hpNow}/${MAX_HP}**.`;
 
           return interaction.reply({
             content: `✅ ${item.name} utilizado!\n${effect}`,
@@ -2384,8 +2548,7 @@ client.on('interactionCreate', async interaction => {
             `💸 <@${actor}> transferiu **R$${amount}** para <@${target.id}>.`,
         });
       }
-
-      if (interaction.commandName === 'convocar') {
+            if (interaction.commandName === 'convocar') {
         const subcommand = interaction.options.getSubcommand();
 
         if (subcommand !== 'assassino') {
@@ -2462,6 +2625,7 @@ client.on('interactionCreate', async interaction => {
           });
 
           const message = await interaction.fetchReply();
+
           await pool.query(
             `UPDATE assassin_contracts SET channel_id = $2, message_id = $3
              WHERE id = $1`,
@@ -2475,6 +2639,344 @@ client.on('interactionCreate', async interaction => {
         }
 
         return;
+      }
+
+      if (interaction.commandName === 'invocar-papai-noel') {
+        if (santaBoss && santaBoss.hp > 0) {
+          return interaction.reply({
+            content: 'O Papai Noel já está ativo!',
+            ephemeral: true,
+          });
+        }
+
+        const db = await pool.connect();
+
+        try {
+          await db.query('BEGIN');
+
+          const r = await db.query(
+            `SELECT quantity FROM inventory WHERE user_id=$1 AND item_id='bengala' FOR UPDATE`,
+            [actor]
+          );
+
+          if (!r.rowCount || Number(r.rows[0].quantity) < 10) {
+            throw new Error('Você precisa ter 10 bengalas doces no inventário.');
+          }
+
+          await db.query(
+            `UPDATE inventory SET quantity=quantity-10 WHERE user_id=$1 AND item_id='bengala'`,
+            [actor]
+          );
+
+          await db.query(
+            `DELETE FROM inventory WHERE user_id=$1 AND item_id='bengala' AND quantity<=0`,
+            [actor]
+          );
+
+          await db.query('COMMIT');
+        } catch (e) {
+          await db.query('ROLLBACK').catch(() => {});
+          db.release();
+
+          return interaction.reply({
+            content: e.message,
+            ephemeral: true,
+          });
+        }
+
+        db.release();
+
+        santaBoss = {
+          hp: BOSS_MAX_HP,
+          lastHit: null,
+        };
+
+        return interaction.reply({
+          content: `🎅 **PAPAI NOEL INVOCADO!** <@${actor}> gastou 10 bengalas doces.
+❤️ Vida do boss: **${BOSS_MAX_HP} HP**.
+⚔️ Todos podem usar /fight sem escolher alvo para atacar!`,
+        });
+      }
+
+      if (interaction.commandName === 'lanchar') {
+        if (interaction.channelId !== LANCHONETE_CHANNEL_ID) {
+          return interaction.reply({
+            content: 'Use /lanchar somente no canal da lanchonete.',
+            ephemeral: true,
+          });
+        }
+
+        const db = await pool.connect();
+
+        try {
+          await db.query('BEGIN');
+          await ensurePlayer(actor);
+
+          const r = await db.query(
+            'SELECT balance,hp,dead FROM players WHERE user_id=$1 FOR UPDATE',
+            [actor]
+          );
+
+          if (r.rows[0].dead || Number(r.rows[0].hp) <= 0) {
+            throw new Error('Jogadores mortos não podem lanchar.');
+          }
+
+          if (Number(r.rows[0].hp) >= MAX_HP) {
+            throw new Error('Sua vida já está cheia.');
+          }
+
+          if (Number(r.rows[0].balance) < 100) {
+            throw new Error('Você precisa de R$100.');
+          }
+
+          const hp = Math.min(MAX_HP, Number(r.rows[0].hp) + 50);
+
+          await db.query(
+            'UPDATE players SET balance=balance-100,hp=$2 WHERE user_id=$1',
+            [actor, hp]
+          );
+
+          await db.query('COMMIT');
+
+          return interaction.reply({
+            content: `🍔 Você comprou um lanche por R$100 e recuperou vida. HP: **${hp}/${MAX_HP}**.`,
+          });
+        } catch (e) {
+          await db.query('ROLLBACK').catch(() => {});
+
+          return interaction.reply({
+            content: e.message,
+            ephemeral: true,
+          });
+        } finally {
+          db.release();
+        }
+      }
+
+      if (interaction.commandName === 'beber') {
+        if (interaction.channelId !== BEBIDA_CHANNEL_ID) {
+          return interaction.reply({
+            content: 'Use /beber somente no canal de bebidas.',
+            ephemeral: true,
+          });
+        }
+
+        const db = await pool.connect();
+
+        try {
+          await db.query('BEGIN');
+          await ensurePlayer(actor);
+
+          const r = await db.query(
+            'SELECT balance,dead,hp FROM players WHERE user_id=$1 FOR UPDATE',
+            [actor]
+          );
+
+          if (r.rows[0].dead || Number(r.rows[0].hp) <= 0) {
+            throw new Error('Jogadores mortos não podem beber.');
+          }
+
+          if (Number(r.rows[0].balance) < 300) {
+            throw new Error('Você precisa de R$300.');
+          }
+
+          await db.query(
+            'UPDATE players SET balance=balance-300 WHERE user_id=$1',
+            [actor]
+          );
+
+          await db.query(
+            `INSERT INTO damage_buffs(user_id,expires_at)
+             VALUES($1,NOW()+INTERVAL '3 hours')
+             ON CONFLICT(user_id)
+             DO UPDATE SET expires_at=NOW()+INTERVAL '3 hours'`,
+            [actor]
+          );
+
+          await db.query('COMMIT');
+
+          return interaction.reply({
+            content: '🥤 Você pagou R$300. Seu dano aumentou em **50% por 3 horas**.',
+          });
+        } catch (e) {
+          await db.query('ROLLBACK').catch(() => {});
+
+          return interaction.reply({
+            content: e.message,
+            ephemeral: true,
+          });
+        } finally {
+          db.release();
+        }
+      }
+
+      if (interaction.commandName === 'se-hospedar') {
+        if (interaction.channelId !== HOSPEDAGEM_CHANNEL_ID) {
+          return interaction.reply({
+            content: 'Use /se-hospedar somente no canal de hospedagem.',
+            ephemeral: true,
+          });
+        }
+
+        if (playersInCombat.has(actor) || playersInBuckshot.has(actor)) {
+          return interaction.reply({
+            content: 'Você não pode se hospedar enquanto estiver em combate.',
+            ephemeral: true,
+          });
+        }
+
+        const db = await pool.connect();
+
+        try {
+          await db.query('BEGIN');
+          await ensurePlayer(actor);
+
+          const r = await db.query(
+            'SELECT balance,dead,hp FROM players WHERE user_id=$1 FOR UPDATE',
+            [actor]
+          );
+
+          if (r.rows[0].dead || Number(r.rows[0].hp) <= 0) {
+            throw new Error('Jogadores mortos não podem se hospedar.');
+          }
+
+          if (Number(r.rows[0].balance) < 100) {
+            throw new Error('Você precisa de R$100.');
+          }
+
+          const exists = await db.query(
+            'SELECT 1 FROM safe_rooms WHERE user_id=$1',
+            [actor]
+          );
+
+          if (exists.rowCount) {
+            throw new Error('Você já está hospedado.');
+          }
+
+          await db.query(
+            'UPDATE players SET balance=balance-100 WHERE user_id=$1',
+            [actor]
+          );
+
+          await db.query(
+            'INSERT INTO safe_rooms(user_id) VALUES($1)',
+            [actor]
+          );
+
+          await db.query('COMMIT');
+
+          return interaction.reply({
+            content: '🏨 Você pagou R$100 e está hospedado. Enquanto estiver aqui, não pode atacar nem receber dano. Use /sair para sair.',
+          });
+        } catch (e) {
+          await db.query('ROLLBACK').catch(() => {});
+
+          return interaction.reply({
+            content: e.message,
+            ephemeral: true,
+          });
+        } finally {
+          db.release();
+        }
+      }
+
+      if (interaction.commandName === 'sair') {
+        if (interaction.channelId !== HOSPEDAGEM_CHANNEL_ID) {
+          return interaction.reply({
+            content: 'Use /sair somente no canal de hospedagem.',
+            ephemeral: true,
+          });
+        }
+
+        const r = await pool.query(
+          'DELETE FROM safe_rooms WHERE user_id=$1',
+          [actor]
+        );
+
+        return interaction.reply({
+          content: r.rowCount
+            ? '🚪 Você saiu da hospedagem. Agora pode voltar a lutar.'
+            : 'Você não está hospedado.',
+        });
+      }
+
+      if (interaction.commandName === 'roubar') {
+        if (interaction.channelId !== ROUBAR_CHANNEL_ID) {
+          return interaction.reply({
+            content: 'Use /roubar somente no canal do evento.',
+            ephemeral: true,
+          });
+        }
+
+        if (Date.now() > robberyEventEndsAt) {
+          return interaction.reply({
+            content: 'Não há evento de roubo ativo neste momento.',
+            ephemeral: true,
+          });
+        }
+
+        const rolls = Math.random() * 100;
+        let object;
+        let value;
+
+        if (rolls < 50) {
+          object = 'cadeira';
+          value = 10;
+        } else if (rolls < 70) {
+          object = 'mesa';
+          value = 100;
+        } else if (rolls < 95) {
+          object = 'pia';
+          value = 80;
+        } else {
+          object = 'geladeira';
+          value = 500;
+        }
+
+        await ensurePlayer(actor);
+
+        await pool.query(
+          'UPDATE players SET balance=balance+$2 WHERE user_id=$1',
+          [actor, value]
+        );
+
+        return interaction.reply({
+          content: `🪑 Você roubou uma **${object}** e recebeu **R$${value}** diretamente no saldo!`,
+        });
+      }
+
+      if (interaction.commandName === 'item') {
+        if (!ADMIN_USER_IDS.includes(actor)) {
+          return interaction.reply({
+            content: 'Você não tem permissão para usar esse comando.',
+            ephemeral: true,
+          });
+        }
+
+        const target = interaction.options.getUser('jogador');
+        const itemId = interaction.options.getString('item');
+        const quantity = interaction.options.getInteger('quantidade');
+
+        if (target.bot) {
+          return interaction.reply({
+            content: 'Não é possível entregar itens a bots.',
+            ephemeral: true,
+          });
+        }
+
+        await ensurePlayer(target.id);
+
+        await pool.query(
+          `INSERT INTO inventory(user_id,item_id,quantity)
+           VALUES($1,$2,$3)
+           ON CONFLICT(user_id,item_id)
+           DO UPDATE SET quantity=inventory.quantity+EXCLUDED.quantity`,
+          [target.id, itemId, quantity]
+        );
+
+        return interaction.reply({
+          content: `🎁 Entreguei **${quantity}x ${ITEMS[itemId].name}** para <@${target.id}>.`,
+        });
       }
 
       if (interaction.commandName === 'salario') {
@@ -2492,8 +2994,7 @@ client.on('interactionCreate', async interaction => {
 
     if (interaction.isButton()) {
       const customId = interaction.customId;
-
-      if (customId.startsWith('assassin:')) {
+            if (customId.startsWith('assassin:')) {
         const [, action, contractId] = customId.split(':');
 
         let assassinMember;
@@ -2624,8 +3125,7 @@ client.on('interactionCreate', async interaction => {
           buckshotChallenges.delete(id);
 
           return interaction.update({
-
-                                                 content: 'O desafio foi cancelado porque um dos jogadores está morto.',
+            content: 'O desafio foi cancelado porque um dos jogadores está morto.',
             components: [],
           });
         }
@@ -2765,8 +3265,7 @@ client.on('interactionCreate', async interaction => {
 
         return;
       }
-
-      if (customId.startsWith('loja:comprar:')) {
+            if (customId.startsWith('loja:comprar:')) {
         const itemId = customId.split(':')[2];
 
         try {
@@ -2878,11 +3377,17 @@ client.on('interactionCreate', async interaction => {
         }
 
         if (defenderDamage > 0) {
-          await takeDamage(combat.guildId, defender, defenderDamage, attacker);
+          const boosted = await getOutgoingDamage(attacker, defenderDamage);
+          await takeDamage(combat.guildId, defender, boosted, attacker);
         }
 
         if (attackerDamage > 0) {
-          await takeDamage(combat.guildId, attacker, attackerDamage, defender);
+          await takeDamage(
+            combat.guildId,
+            attacker,
+            await getOutgoingDamage(defender, attackerDamage),
+            defender
+          );
         }
 
         const [defenderHP, attackerHP] = await Promise.all([
