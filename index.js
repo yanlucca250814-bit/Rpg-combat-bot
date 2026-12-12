@@ -29,7 +29,33 @@ const LANCHONETE_CHANNEL_ID = '1580952420635246794';
 const BEBIDA_CHANNEL_ID = '1580951800486559966';
 const BOSS_MAX_HP = 500;
 const BOSS_DAMAGE = 10;
+const SANTA_BOSS_PHASES = {
+  1: {
+    cooldown: 8000,
+    attacks: [
+      { name: 'Bola de Neve', damage: 10 },
+      { name: 'Trenó Desgovernado', damage: 15 },
+    ],
+  },
+  2: {
+    cooldown: 6000,
+    attacks: [
+      { name: 'Tempestade Congelante', damage: 18 },
+      { name: 'Presente Explosivo', damage: 22 },
+    ],
+  },
+  3: {
+    cooldown: 4000,
+    attacks: [
+      { name: 'Avalanche Natalina', damage: 25 },
+      { name: 'Gnomos Voadores', damage: 30 },
+    ],
+  },
+};
 let santaBoss = null;
+let santaBossAttackTimer = null;
+const santaBossAttacks = new Map();
+const santaBossPlayerCooldowns = new Map();
 let robberyEventEndsAt = 0;
 let robberyEventTimer = null;
 
@@ -904,25 +930,45 @@ async function getOutgoingDamage(userId, amount) {
 
 async function getDamageMultiplier(userId) {
   if (!userId) return 1;
-  const r = await pool.query('SELECT expires_at FROM damage_buffs WHERE user_id = $1', [userId]);
-  if (!r.rowCount) return 1;
-  if (new Date(r.rows[0].expires_at).getTime() <= Date.now()) {
+
+  const result = await pool.query(
+    `SELECT (expires_at > NOW()) AS active
+     FROM damage_buffs WHERE user_id = $1`,
+    [userId]
+  );
+
+  if (!result.rowCount) return 1;
+
+  if (!result.rows[0].active) {
     await pool.query('DELETE FROM damage_buffs WHERE user_id = $1', [userId]);
     return 1;
   }
+
   return 1.5;
 }
 
 async function hasSantaHat(userId) {
-  const r = await pool.query('SELECT santa_hat FROM player_cosmetics WHERE user_id = $1', [userId]);
-  return !!r.rows[0]?.santa_hat;
+  if (!userId) return false;
+
+  const result = await pool.query(
+    `SELECT EXISTS (
+       SELECT 1 FROM player_cosmetics
+       WHERE user_id = $1 AND santa_hat = TRUE
+     ) AS equipped`,
+    [userId]
+  );
+
+  return result.rows[0]?.equipped === true;
 }
 
 async function takeDamage(guildId, userId, amount, killerId = null) {
   await ensurePlayer(userId);
   if (await isHoused(userId)) return getHP(userId);
 
-  let finalAmount = Math.max(0, Math.floor(Number(amount) * (await hasSantaHat(userId) ? 0.7 : 1)));
+  const baseAmount = Math.max(0, Math.floor(Number(amount) || 0));
+  const hatMultiplier = (await hasSantaHat(userId)) ? 0.7 : 1;
+  const finalAmount = Math.max(0, Math.floor(baseAmount * hatMultiplier));
+
   const result = await pool.query(
     `UPDATE players SET hp = GREATEST(0, hp - $2)
      WHERE user_id = $1 RETURNING hp`,
@@ -930,10 +976,244 @@ async function takeDamage(guildId, userId, amount, killerId = null) {
   );
 
   const remaining = Number(result.rows[0].hp);
-
   if (remaining === 0) await markDead(guildId, userId, killerId);
-
   return remaining;
+}
+
+function getSantaBossPhase() {
+  if (!santaBoss) return 1;
+  const ratio = santaBoss.hp / BOSS_MAX_HP;
+  if (ratio <= 0.20) return 3;
+  if (ratio <= 0.50) return 2;
+  return 1;
+}
+
+function getSantaBossPhaseText() {
+  const phase = getSantaBossPhase();
+  if (phase === 1) return '🎅 Fase 1 — Papai Noel';
+  if (phase === 2) return '❄️ Fase 2 — Papai Noel Furioso';
+  return '🔥 Fase 3 — Papai Noel Enfurecido';
+}
+
+function scheduleSantaBossAttack() {
+  if (!santaBoss || santaBoss.hp <= 0) return;
+  if (santaBossAttackTimer) clearTimeout(santaBossAttackTimer);
+
+  const phase = getSantaBossPhase();
+  santaBossAttackTimer = setTimeout(() => {
+    launchSantaBossAttack().catch(error => {
+      console.error('Erro no ataque do Papai Noel:', error);
+    });
+  }, SANTA_BOSS_PHASES[phase].cooldown);
+}
+
+async function launchSantaBossAttack() {
+  if (!santaBoss || santaBoss.hp <= 0) return;
+
+  if (santaBoss.stunnedUntil && Date.now() < santaBoss.stunnedUntil) {
+    scheduleSantaBossAttack();
+    return;
+  }
+
+  const phase = getSantaBossPhase();
+  const guild = await client.guilds.fetch(santaBoss.guildId);
+  const potentialTargets = phase === 3
+    ? [...santaBoss.participants]
+    : (santaBoss.lastHit ? [santaBoss.lastHit] : []);
+
+  const targets = [];
+  for (const userId of potentialTargets) {
+    if (!(await isDead(guild, userId)) && !(await isHoused(userId))) {
+      targets.push(userId);
+    }
+  }
+
+  if (!targets.length) {
+    scheduleSantaBossAttack();
+    return;
+  }
+
+  const attacks = SANTA_BOSS_PHASES[phase].attacks;
+  const attack = attacks[Math.floor(Math.random() * attacks.length)];
+  const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const attackData = {
+    id,
+    phase,
+    attack,
+    targets,
+    responses: new Map(),
+    guildId: santaBoss.guildId,
+    message: null,
+    timer: null,
+  };
+  santaBossAttacks.set(id, attackData);
+
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId(`santadef:parry:${id}`).setLabel('Parry').setStyle(ButtonStyle.Primary),
+    new ButtonBuilder().setCustomId(`santadef:escudo:${id}`).setLabel('Escudo').setStyle(ButtonStyle.Success),
+    new ButtonBuilder().setCustomId(`santadef:esquiva:${id}`).setLabel('Esquiva').setStyle(ButtonStyle.Secondary)
+  );
+
+  try {
+    const channel = await client.channels.fetch(santaBoss.channelId);
+    if (!channel?.isTextBased()) throw new Error('Canal do boss indisponível.');
+
+    attackData.message = await channel.send({
+      content:
+        `🎅 **PAPAI NOEL ESTÁ ATACANDO!**\n\n` +
+        `⚔️ Ataque: **${attack.name}**\n` +
+        `💥 Dano: **${attack.damage} HP**\n` +
+        `❤️ Vida do boss: **${santaBoss.hp}/${BOSS_MAX_HP} HP**\n` +
+        `${getSantaBossPhaseText()}\n\n` +
+        `🎯 Alvos: ${targets.map(userId => `<@${userId}>`).join(', ')}\n` +
+        `Cada alvo tem 15 segundos para escolher uma defesa.`,
+      components: [row],
+    });
+
+    attackData.timer = setTimeout(() => {
+      resolveSantaBossAttack(id).catch(error => {
+        console.error('Erro ao resolver ataque do Papai Noel:', error);
+      });
+    }, TURN_TIME);
+  } catch (error) {
+    santaBossAttacks.delete(id);
+    console.error('Não foi possível publicar o ataque do Papai Noel:', error);
+    scheduleSantaBossAttack();
+  }
+}
+
+async function resolveSantaBossAttack(id) {
+  const data = santaBossAttacks.get(id);
+  if (!data) return;
+  santaBossAttacks.delete(id);
+  if (data.timer) clearTimeout(data.timer);
+
+  if (!santaBoss || santaBoss.hp <= 0) {
+    await data.message?.edit({ content: '🎅 O combate terminou.', components: [] }).catch(() => {});
+    return;
+  }
+
+  const results = [];
+  for (const userId of data.targets) {
+    if (await isDead(await client.guilds.fetch(data.guildId), userId)) continue;
+
+    const defense = data.responses.get(userId);
+    let damage = data.attack.damage;
+    let outcome = 'não escolheu uma defesa';
+
+    if (defense) {
+      const roll = Math.random() * 100;
+      const successChance = defense === 'escudo' ? 30 : 20;
+      if (roll <= successChance) {
+        damage = 0;
+        outcome = `${defense} bem-sucedido`;
+        if (defense === 'escudo') {
+          santaBoss.stunnedUntil = Date.now() + 30000;
+          outcome += ' — Papai Noel ficou atordoado por 30 segundos';
+        }
+      } else {
+        outcome = `${defense} falhou`;
+      }
+    }
+
+    if (damage > 0) {
+      const hp = await takeDamage(data.guildId, userId, damage, null);
+      results.push(`💥 <@${userId}> ${outcome} e recebeu **${damage} de dano**. HP: **${hp}/${MAX_HP}**.`);
+    } else {
+      results.push(`🛡️ <@${userId}>: ${outcome}.`);
+    }
+  }
+
+  await data.message?.edit({
+    content: `🎅 **ATAQUE DO PAPAI NOEL RESOLVIDO!**\n⚔️ ${data.attack.name}\n${results.join('\n') || 'Nenhum alvo recebeu dano.'}`,
+    components: [],
+  }).catch(() => {});
+
+  scheduleSantaBossAttack();
+}
+
+async function finishSantaBoss(winner) {
+  if (!santaBoss || santaBoss.hp > 0) return null;
+  if (santaBossAttackTimer) clearTimeout(santaBossAttackTimer);
+  santaBossAttackTimer = null;
+
+  for (const attack of santaBossAttacks.values()) {
+    if (attack.timer) clearTimeout(attack.timer);
+    await attack.message?.edit({ content: '🎅 O Papai Noel foi derrotado. Ataque cancelado.', components: [] }).catch(() => {});
+  }
+  santaBossAttacks.clear();
+
+  const roll = Math.random() * 100;
+  let rewardText;
+  if (roll < 50) {
+    await pool.query('UPDATE players SET balance=balance+2500 WHERE user_id=$1', [winner]);
+    rewardText = '💰 **R$2.500**';
+  } else if (roll < 75) {
+    await pool.query(`INSERT INTO inventory(user_id,item_id,quantity) VALUES($1,'bengala_afiada',1) ON CONFLICT(user_id,item_id) DO UPDATE SET quantity=inventory.quantity+1`, [winner]);
+    rewardText = '🗡️ **Bengala afiada**';
+  } else if (roll < 95) {
+    await pool.query(`INSERT INTO inventory(user_id,item_id,quantity) VALUES($1,'doce',100) ON CONFLICT(user_id,item_id) DO UPDATE SET quantity=inventory.quantity+100`, [winner]);
+    rewardText = '🍬 **100 doces**';
+  } else {
+    await pool.query(`INSERT INTO player_cosmetics(user_id,santa_hat) VALUES($1,TRUE) ON CONFLICT(user_id) DO UPDATE SET santa_hat=TRUE`, [winner]);
+    rewardText = '🎅 **Gorro permanente** (reduz 30% do dano recebido)';
+  }
+
+  santaBoss = null;
+  return rewardText;
+}
+
+async function attackSantaBoss(interaction, userId) {
+  if (!santaBoss || santaBoss.hp <= 0) {
+    throw new Error('Não existe um Papai Noel ativo. Use 10 bengalas doces para invocá-lo.');
+  }
+  if (await isDead(interaction.guild, userId)) throw new Error('Jogadores mortos não podem atacar o boss.');
+  if (await isHoused(userId)) throw new Error('Você está hospedado e não pode atacar. Use /sair primeiro.');
+
+  const now = Date.now();
+  const nextAttackAt = santaBossPlayerCooldowns.get(userId) || 0;
+  if (now < nextAttackAt) {
+    const seconds = Math.ceil((nextAttackAt - now) / 1000);
+    throw new Error(`Aguarde ${seconds} segundo(s) para atacar o Papai Noel novamente.`);
+  }
+  santaBossPlayerCooldowns.set(userId, now + 3000);
+
+  const inv = await pool.query(
+    `SELECT quantity FROM inventory WHERE user_id=$1 AND item_id='bengala_afiada'`,
+    [userId]
+  );
+  const weaponDamage = inv.rowCount && Number(inv.rows[0].quantity) > 0 ? 20 : BOSS_DAMAGE;
+  const baseDamage = Math.max(1, Math.floor(weaponDamage * await getDamageMultiplier(userId)));
+
+  const phase = getSantaBossPhase();
+  const defense = ['parry', 'escudo', 'esquiva'][Math.floor(Math.random() * 3)];
+  const defended = Math.random() < 0.25;
+  const damage = defended ? Math.max(1, Math.floor(baseDamage * 0.5)) : baseDamage;
+
+  santaBoss.participants.add(userId);
+  santaBoss.hp = Math.max(0, santaBoss.hp - damage);
+  santaBoss.lastHit = userId;
+
+  if (santaBoss.hp <= 0) {
+    const rewardText = await finishSantaBoss(userId);
+    return interaction.reply({
+      content: `🎉 **PAPAI NOEL DERROTADO!**\n⚔️ Último golpe: <@${userId}>.\n🏆 Recompensa: ${rewardText}`,
+    });
+  }
+
+  const newPhase = getSantaBossPhase();
+  let phaseNotice = '';
+  if (newPhase !== phase) {
+    phaseNotice = `\n\n🚨 **${getSantaBossPhaseText()}!** Os ataques do boss ficaram mais fortes.`;
+    scheduleSantaBossAttack();
+  }
+
+  return interaction.reply({
+    content:
+      `⚔️ <@${userId}> atacou o Papai Noel e causou **${damage} de dano**!` +
+      (defended ? `\n🛡️ Papai Noel usou **${defense}** e reduziu o dano recebido!` : '') +
+      `\n❤️ Boss: **${santaBoss.hp}/${BOSS_MAX_HP} HP**.\n${getSantaBossPhaseText()}` + phaseNotice,
+  });
 }
 
 async function healPlayer(userId, amount) {
@@ -2718,7 +2998,12 @@ client.on('interactionCreate', async interaction => {
         santaBoss = {
           hp: BOSS_MAX_HP,
           lastHit: null,
+          participants: new Set(),
+          guildId: interaction.guildId,
+          channelId: interaction.channelId,
+          stunnedUntil: 0,
         };
+        scheduleSantaBossAttack();
 
         return interaction.reply({
           content: `🎅 **PAPAI NOEL INVOCADO!** <@${actor}> gastou 10 bengalas doces.
@@ -3315,6 +3600,35 @@ client.on('interactionCreate', async interaction => {
           });
         }
 
+        return;
+      }
+
+      if (customId.startsWith('santadef:')) {
+        const [, defense, id] = customId.split(':');
+        const attack = santaBossAttacks.get(id);
+
+        if (!attack) {
+          return interaction.reply({ content: 'Esse ataque do Papai Noel já terminou.', ephemeral: true });
+        }
+        if (!['parry', 'escudo', 'esquiva'].includes(defense)) {
+          return interaction.reply({ content: 'Defesa inválida.', ephemeral: true });
+        }
+        if (!attack.targets.includes(interaction.user.id)) {
+          return interaction.reply({ content: 'Você não é um dos alvos desse ataque.', ephemeral: true });
+        }
+        if (attack.responses.has(interaction.user.id)) {
+          return interaction.reply({ content: 'Você já escolheu sua defesa!', ephemeral: true });
+        }
+        if (defense === 'parry' && isStunned(interaction.user.id)) {
+          return interaction.reply({ content: '💫 Você está atordoado e não pode usar Parry.', ephemeral: true });
+        }
+
+        attack.responses.set(interaction.user.id, defense);
+        await interaction.reply({ content: `🛡️ Você escolheu **${defense}**!`, ephemeral: true });
+
+        if (attack.responses.size >= attack.targets.length) {
+          await resolveSantaBossAttack(id);
+        }
         return;
       }
 
