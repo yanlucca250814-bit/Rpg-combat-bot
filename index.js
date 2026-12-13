@@ -152,6 +152,12 @@ const buckshotChallenges = new Map();
 const buckshotGames = new Map();
 const playersInBuckshot = new Map();
 
+// Minigame recreativo /caos (independente do RPG principal).
+const chaosGames = new Map();
+let nextChaosId = 1;
+const CHAOS_MAX_PLAYERS = 10;
+const CHAOS_TURN_MS = 20000;
+
 let nextCombatId = 1;
 let nextBuckshotId = 1;
 
@@ -2030,6 +2036,165 @@ async function shootBuckshot(game, shooterId, targetType, manualFive = false) {
   });
 }
 /* =========================
+   MINIGAME /CAOS
+========================= */
+
+const CHAOS_EVENTS = [
+  {
+    name: '☄️ CHUVA DE METEOROS',
+    description: 'Meteoros estão caindo por toda a arena!',
+    chances: { correr: 0.58, abrigo: 0.90, arriscar: 0.24 },
+  },
+  {
+    name: '🌪️ FURACÃO GIGANTE',
+    description: 'Um furacão está varrendo tudo pelo caminho!',
+    chances: { correr: 0.90, abrigo: 0.42, arriscar: 0.20 },
+  },
+  {
+    name: '🐔 INVASÃO DE GALINHAS',
+    description: 'Uma horda de galinhas furiosas invadiu a arena!',
+    chances: { correr: 0.62, abrigo: 0.28, arriscar: 0.84 },
+  },
+  {
+    name: '🧊 TEMPESTADE CONGELANTE',
+    description: 'Uma onda de gelo está congelando a arena!',
+    chances: { correr: 0.66, abrigo: 0.78, arriscar: 0.22 },
+  },
+  {
+    name: '🏚️ ARENA DESMORONANDO',
+    description: 'O chão está rachando e partes da arena estão desabando!',
+    chances: { correr: 0.78, abrigo: 0.56, arriscar: 0.32 },
+  },
+  {
+    name: '🔥 CHÃO EM CHAMAS',
+    description: 'O chão inteiro começou a pegar fogo!',
+    chances: { correr: 0.84, abrigo: 0.48, arriscar: 0.25 },
+  },
+];
+
+function chaosLobbyText(game) {
+  const list = game.players.map((id, i) => `${i + 1}. <@${id}>`).join('\n') || 'Ninguém entrou ainda.';
+  return `🌪️ **ARENA DO CAOS — SALA DE ESPERA**\n\n` +
+    `O caos está prestes a começar!\n` +
+    `👥 **Jogadores: ${game.players.length}/${CHAOS_MAX_PLAYERS}**\n\n` +
+    `${list}\n\n` +
+    `Use **/caos entrar** para participar. O organizador usa **/caos comecar** quando estiver pronto.\n` +
+    `⏱️ Cada rodada terá 20 segundos para escolher uma ação.\n` +
+    `🎮 Minigame recreativo: não altera os dados do RPG.`;
+}
+
+function chaosRoundText(game, extra = '') {
+  const chosen = game.choices.size;
+  const total = game.alive.length;
+  const waiting = game.alive.filter(id => !game.choices.has(id));
+  return `🌪️ **ARENA DO CAOS — RODADA ${game.round}**\n\n` +
+    `**${game.event.name}**\n${game.event.description}\n\n` +
+    `👥 **Sobreviventes:** ${total}\n` +
+    `🗳️ **Escolhas recebidas:** ${chosen}/${total}\n` +
+    (waiting.length ? `⏳ Aguardando: ${waiting.map(id => `<@${id}>`).join(', ')}\n\n` : '\n') +
+    `Escolha uma ação nos botões abaixo. Você tem **20 segundos**.\n` +
+    `🏃 Correr • 🛡️ Procurar abrigo • 🎲 Arriscar` +
+    (extra ? `\n\n${extra}` : '');
+}
+
+function chaosActionButtons(game, disabled = false) {
+  return [new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId(`caos:run:${game.id}`).setLabel('Correr').setEmoji('🏃').setStyle(ButtonStyle.Primary).setDisabled(disabled),
+    new ButtonBuilder().setCustomId(`caos:shelter:${game.id}`).setLabel('Procurar abrigo').setEmoji('🛡️').setStyle(ButtonStyle.Success).setDisabled(disabled),
+    new ButtonBuilder().setCustomId(`caos:risk:${game.id}`).setLabel('Arriscar').setEmoji('🎲').setStyle(ButtonStyle.Secondary).setDisabled(disabled),
+  )];
+}
+
+async function finishChaosGame(game, winnerId = null, reason = '') {
+  if (game.timer) clearTimeout(game.timer);
+  if (game.nextTimer) clearTimeout(game.nextTimer);
+  game.phase = 'finished';
+  chaosGames.delete(game.guildId);
+  const ending = winnerId
+    ? `🏆 **<@${winnerId}> venceu a Arena do Caos!**`
+    : '💥 **A Arena do Caos terminou sem vencedor!**';
+  await game.message.edit({
+    content: `🌪️ **FIM DA ARENA DO CAOS**\n\n${ending}${reason ? `\n${reason}` : ''}\n\nA partida acabou. Use **/caos iniciar** para criar outra sala.`,
+    components: [],
+  }).catch(error => console.error('Erro ao encerrar Arena do Caos:', error));
+}
+
+async function resolveChaosRound(game) {
+  if (game.phase !== 'choosing') return;
+  if (game.timer) clearTimeout(game.timer);
+  game.phase = 'resolving';
+
+  const eliminated = [];
+  const survivors = [];
+  const actionNames = { correr: '🏃 correu', abrigo: '🛡️ procurou abrigo', arriscar: '🎲 decidiu arriscar' };
+
+  for (const playerId of game.alive) {
+    // Quem não escolheu dentro do prazo recebe uma ação aleatória.
+    let action = game.choices.get(playerId);
+    let automatic = false;
+    if (!action) {
+      action = ['correr', 'abrigo', 'arriscar'][Math.floor(Math.random() * 3)];
+      automatic = true;
+    }
+    const chance = game.event.chances[action] ?? 0.5;
+    const survived = Math.random() < chance;
+    if (survived) survivors.push(playerId);
+    else eliminated.push(playerId);
+    game.results.push(`${survived ? '✅' : '💀'} <@${playerId}> ${actionNames[action]}${automatic ? ' *(automático)*' : ''} — ${survived ? 'sobreviveu' : 'foi eliminado'}.`);
+  }
+
+  // Evita uma partida terminar de forma frustrante se todos falharem no mesmo evento.
+  if (survivors.length === 0 && eliminated.length > 0) {
+    const luckyId = eliminated.splice(Math.floor(Math.random() * eliminated.length), 1)[0];
+    survivors.push(luckyId);
+    game.results.push(`🍀 <@${luckyId}> teve uma sorte absurda e ganhou uma segunda chance!`);
+  }
+
+  game.alive = survivors;
+  const summary = game.results.join('\n');
+  game.results = [];
+
+  if (game.alive.length <= 1) {
+    if (game.timer) clearTimeout(game.timer);
+    game.phase = 'finished';
+    chaosGames.delete(game.guildId);
+    await game.message.edit({
+      content: `🌪️ **FIM DA ARENA DO CAOS — RODADA ${game.round}**\n**${game.event.name}**\n\n${summary}\n\n${game.alive.length === 1 ? `🏆 **<@${game.alive[0]}> venceu e foi o último sobrevivente!**` : '💥 Ninguém sobreviveu.'}\n\nUse **/caos iniciar** para criar outra sala.`,
+      components: [],
+    }).catch(() => {});
+    return;
+  }
+
+  game.phase = 'between';
+  await game.message.edit({
+    content: `🌪️ **RESULTADO DA RODADA ${game.round}**\n**${game.event.name}**\n\n${summary}\n\n` +
+      `👥 **${game.alive.length} sobreviventes restantes:** ${game.alive.map(id => `<@${id}>`).join(', ')}\n` +
+      `⏭️ Próxima rodada em 5 segundos...`,
+    components: [],
+  }).catch(error => console.error('Erro ao publicar resultado do Caos:', error));
+
+  game.nextTimer = setTimeout(() => startChaosRound(game).catch(error => {
+    console.error('Erro ao iniciar próxima rodada do Caos:', error);
+    finishChaosGame(game).catch(() => {});
+  }), 5000);
+}
+
+async function startChaosRound(game) {
+  if (game.phase === 'finished' || chaosGames.get(game.guildId) !== game) return;
+  if (game.alive.length <= 1) return finishChaosGame(game, game.alive[0] || null);
+  game.round += 1;
+  game.phase = 'choosing';
+  game.choices = new Map();
+  game.results = [];
+  game.event = CHAOS_EVENTS[Math.floor(Math.random() * CHAOS_EVENTS.length)];
+  await game.message.edit({ content: chaosRoundText(game), components: chaosActionButtons(game) });
+  game.timer = setTimeout(() => resolveChaosRound(game).catch(error => {
+    console.error('Erro ao resolver rodada do Caos:', error);
+    finishChaosGame(game).catch(() => {});
+  }), CHAOS_TURN_MS);
+}
+
+/* =========================
    COMANDOS SLASH
 ========================= */
 
@@ -2213,6 +2378,14 @@ const commands = [
       {name:'Poção de cura',value:'pocao'},{name:'Bomba',value:'bomba'},{name:'Bengala doce',value:'bengala'},
       {name:'Bengala afiada',value:'bengala_afiada'},{name:'Doce',value:'doce'},{name:'Gorro',value:'gorro'}))
     .addIntegerOption(o => o.setName('quantidade').setDescription('Quantidade.').setMinValue(1).setMaxValue(10000).setRequired(true)),
+
+  new SlashCommandBuilder()
+    .setName('caos')
+    .setDescription('Jogue a Arena do Caos com outros membros (minigame recreativo).')
+    .addSubcommand(sub => sub.setName('iniciar').setDescription('Cria uma sala para até 10 jogadores.'))
+    .addSubcommand(sub => sub.setName('entrar').setDescription('Entra na sala de Caos aberta.'))
+    .addSubcommand(sub => sub.setName('sair').setDescription('Sai da sala antes de a partida começar.'))
+    .addSubcommand(sub => sub.setName('comecar').setDescription('Inicia a partida (somente quem criou a sala).')),
 ];
 
 async function registerCommands() {
@@ -2265,6 +2438,67 @@ client.on('interactionCreate', async interaction => {
   try {
     if (interaction.isChatInputCommand()) {
       const actor = interaction.user.id;
+
+      if (interaction.commandName === 'caos') {
+        if (!interaction.guild) {
+          return interaction.reply({ content: 'A Arena do Caos só pode ser usada dentro de um servidor.', ephemeral: true });
+        }
+        const sub = interaction.options.getSubcommand();
+        const game = chaosGames.get(interaction.guildId);
+
+        if (sub === 'iniciar') {
+          if (game && game.phase !== 'finished') {
+            return interaction.reply({ content: 'Já existe uma sala ou partida de Caos neste servidor.', ephemeral: true });
+          }
+          const newGame = {
+            id: String(nextChaosId++), guildId: interaction.guildId, hostId: actor,
+            players: [actor], alive: [], choices: new Map(), results: [], round: 0,
+            phase: 'lobby', message: null, timer: null, nextTimer: null, event: null,
+          };
+          chaosGames.set(interaction.guildId, newGame);
+          await interaction.reply({ content: chaosLobbyText(newGame) });
+          newGame.message = await interaction.fetchReply();
+          return;
+        }
+
+        if (!game || game.phase === 'finished') {
+          return interaction.reply({ content: 'Não existe uma sala de Caos aberta. Use **/caos iniciar**.', ephemeral: true });
+        }
+
+        if (sub === 'entrar') {
+          if (game.phase !== 'lobby') return interaction.reply({ content: 'A partida já começou. Você não pode entrar agora.', ephemeral: true });
+          if (game.players.includes(actor)) return interaction.reply({ content: 'Você já está na sala!', ephemeral: true });
+          if (game.players.length >= CHAOS_MAX_PLAYERS) return interaction.reply({ content: 'A sala está cheia! O limite é de 10 jogadores.', ephemeral: true });
+          game.players.push(actor);
+          await game.message.edit({ content: chaosLobbyText(game) });
+          return interaction.reply({ content: '✅ Você entrou na Arena do Caos!', ephemeral: true });
+        }
+
+        if (sub === 'sair') {
+          if (game.phase !== 'lobby') return interaction.reply({ content: 'Você só pode sair antes de a partida começar.', ephemeral: true });
+          if (!game.players.includes(actor)) return interaction.reply({ content: 'Você não está nessa sala.', ephemeral: true });
+          game.players = game.players.filter(id => id !== actor);
+          if (game.players.length === 0) {
+            chaosGames.delete(interaction.guildId);
+            await game.message.edit({ content: '🌪️ A sala do Caos foi cancelada porque todos saíram.', components: [] });
+          } else {
+            if (game.hostId === actor) game.hostId = game.players[0];
+            await game.message.edit({ content: chaosLobbyText(game) });
+          }
+          return interaction.reply({ content: 'Você saiu da sala do Caos.', ephemeral: true });
+        }
+
+        if (sub === 'comecar') {
+          if (game.phase !== 'lobby') return interaction.reply({ content: 'Essa partida já começou.', ephemeral: true });
+          if (game.hostId !== actor) return interaction.reply({ content: 'Somente quem criou a sala pode iniciar a partida.', ephemeral: true });
+          if (game.players.length < 2) return interaction.reply({ content: 'São necessários pelo menos 2 jogadores para começar.', ephemeral: true });
+          game.alive = [...game.players];
+          game.phase = 'starting';
+          await interaction.reply({ content: '🌪️ A Arena do Caos está começando!', ephemeral: true });
+          await startChaosRound(game);
+          return;
+        }
+      }
 
       if (interaction.commandName === 'vazio') {
         if (!interaction.guild) {
@@ -3366,7 +3600,32 @@ client.on('interactionCreate', async interaction => {
 
     if (interaction.isButton()) {
       const customId = interaction.customId;
-            if (customId.startsWith('assassin:')) {
+
+      if (customId.startsWith('caos:')) {
+        const [, action, gameId] = customId.split(':');
+        const game = chaosGames.get(interaction.guildId);
+        if (!game || game.id !== gameId || game.phase !== 'choosing') {
+          return interaction.reply({ content: 'Essa rodada do Caos já terminou.', ephemeral: true });
+        }
+        const playerId = interaction.user.id;
+        if (!game.alive.includes(playerId)) {
+          return interaction.reply({ content: 'Você não está participando desta partida.', ephemeral: true });
+        }
+        if (game.choices.has(playerId)) {
+          return interaction.reply({ content: 'Você já escolheu sua ação nesta rodada!', ephemeral: true });
+        }
+        const actionMap = { run: 'correr', shelter: 'abrigo', risk: 'arriscar' };
+        const chosenAction = actionMap[action];
+        if (!chosenAction) return interaction.reply({ content: 'Ação inválida.', ephemeral: true });
+        game.choices.set(playerId, chosenAction);
+        await interaction.update({ content: chaosRoundText(game, `✅ <@${playerId}> escolheu sua ação.`), components: chaosActionButtons(game) });
+        if (game.choices.size >= game.alive.length) {
+          await resolveChaosRound(game);
+        }
+        return;
+      }
+
+      if (customId.startsWith('assassin:')) {
         const [, action, contractId] = customId.split(':');
 
         let assassinMember;
