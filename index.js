@@ -4157,4 +4157,21 @@ client.on('messageCreate', async message => {
 });
 
 /* =========================
-   INI
+   INICIALIZAÇÃO
+========================= */
+
+async function start() {
+  await initDatabase();
+  await registerCommands();
+  await client.login(TOKEN);
+}
+
+start().catch(error => {
+  console.error('Erro ao iniciar o bot:', error);
+  process.exit(1);
+});
+
+process.on('SIGTERM', async () => {
+  await pool.end().catch(() => {});
+  process.exit(0);
+});
