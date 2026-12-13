@@ -2281,9 +2281,28 @@ client.on('interactionCreate', async interaction => {
         }
 
         await interaction.deferReply();
+        await ensurePlayer(actor);
         await ensurePlayer(target.id);
+
+        const targetBefore = await getPlayer(target.id);
+        if (targetBefore.dead || Number(targetBefore.hp) <= 0) {
+          return interaction.editReply(`❌ <@${target.id}> já está morto. Escolha um jogador vivo.`);
+        }
+
         await markDead(interaction.guildId, target.id, actor);
-        return interaction.editReply(`💜 <@${target.id}> foi brutalmente moggado.`);
+
+        const [actorAfter, targetAfter] = await Promise.all([
+          getPlayer(actor),
+          getPlayer(target.id),
+        ]);
+
+        const gojoGif = 'https://media1.tenor.com/m/UUfrYxebxOMAAAAd/gojo-satoru-gojo.gif';
+        const resultMessage =
+          `💜 **<@${actor}> brutalmente moggou <@${target.id}> com Vazio Roxo!**\n\n` +
+          `🌀 **Quem usou:** <@${actor}> — HP: **${actorAfter.hp}**\n` +
+          `💀 **Quem foi atingido:** <@${target.id}> — HP: **${targetAfter.hp}**`;
+
+        return interaction.editReply(`${gojoGif}\n\n${resultMessage}`);
       }
 
       if (interaction.commandName === 'xp') {
