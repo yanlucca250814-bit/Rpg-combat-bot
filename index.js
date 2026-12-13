@@ -2297,21 +2297,12 @@ client.on('interactionCreate', async interaction => {
           getPlayer(target.id),
         ]);
 
-        const gojoGif = 'https://media1.tenor.com/m/UUfrYxebxOMAAAAd/gojo-satoru-gojo.gif';
         const resultMessage =
           `**<@${actor}> usou o Vazio Roxo em <@${target.id}>!**\n\n` +
           `🌀 **Quem usou:** <@${actor}> — HP: **${actorAfter.hp}**\n` +
           `💀 **Quem foi atingido:** <@${target.id}> — HP: **${targetAfter.hp}**`;
 
-        // Incorpora o GIF no embed para o Discord exibi-lo dentro da mensagem.
-        const gojoEmbed = new EmbedBuilder()
-          .setColor(0x6B4EFF)
-          .setImage(gojoGif);
-
-        return interaction.editReply({
-          content: resultMessage,
-          embeds: [gojoEmbed],
-        });
+        return interaction.editReply({ content: resultMessage });
       }
 
       if (interaction.commandName === 'xp') {
