@@ -4,6 +4,7 @@ const {
   REST,
   Routes,
   SlashCommandBuilder,
+  EmbedBuilder,
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
@@ -2302,16 +2303,14 @@ client.on('interactionCreate', async interaction => {
           `🌀 **Quem usou:** <@${actor}> — HP: **${actorAfter.hp}**\n` +
           `💀 **Quem foi atingido:** <@${target.id}> — HP: **${targetAfter.hp}**`;
 
-        // Baixa o GIF e envia como anexo para a animação aparecer dentro do Discord.
-        const gifResponse = await fetch(gojoGif);
-        if (!gifResponse.ok) {
-          throw new Error(`Não foi possível baixar o GIF do Gojo: HTTP ${gifResponse.status}`);
-        }
-        const gifBuffer = Buffer.from(await gifResponse.arrayBuffer());
+        // Incorpora o GIF no embed para o Discord exibi-lo dentro da mensagem.
+        const gojoEmbed = new EmbedBuilder()
+          .setColor(0x6B4EFF)
+          .setImage(gojoGif);
 
         return interaction.editReply({
           content: resultMessage,
-          files: [{ attachment: gifBuffer, name: 'vazio-roxo.gif' }],
+          embeds: [gojoEmbed],
         });
       }
 
