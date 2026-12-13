@@ -2298,7 +2298,7 @@ client.on('interactionCreate', async interaction => {
 
         const gojoGif = 'https://media1.tenor.com/m/UUfrYxebxOMAAAAd/gojo-satoru-gojo.gif';
         const resultMessage =
-          `💜 **<@${actor}> brutalmente moggou <@${target.id}> com Vazio Roxo!**\n\n` +
+          `**<@${actor}> usou o Vazio Roxo em <@${target.id}>!**\n\n` +
           `🌀 **Quem usou:** <@${actor}> — HP: **${actorAfter.hp}**\n` +
           `💀 **Quem foi atingido:** <@${target.id}> — HP: **${targetAfter.hp}**`;
 
