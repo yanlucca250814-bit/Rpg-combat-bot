@@ -2302,7 +2302,17 @@ client.on('interactionCreate', async interaction => {
           `🌀 **Quem usou:** <@${actor}> — HP: **${actorAfter.hp}**\n` +
           `💀 **Quem foi atingido:** <@${target.id}> — HP: **${targetAfter.hp}**`;
 
-        return interaction.editReply(`${gojoGif}\n\n${resultMessage}`);
+        // Baixa o GIF e envia como anexo para a animação aparecer dentro do Discord.
+        const gifResponse = await fetch(gojoGif);
+        if (!gifResponse.ok) {
+          throw new Error(`Não foi possível baixar o GIF do Gojo: HTTP ${gifResponse.status}`);
+        }
+        const gifBuffer = Buffer.from(await gifResponse.arrayBuffer());
+
+        return interaction.editReply({
+          content: resultMessage,
+          files: [{ attachment: gifBuffer, name: 'vazio-roxo.gif' }],
+        });
       }
 
       if (interaction.commandName === 'xp') {
