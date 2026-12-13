@@ -4145,7 +4145,7 @@ client.on('interactionCreate', async interaction => {
 client.on('messageCreate', async message => {
   try {
     if (!message.guild || message.author.bot) return;
-    if (message.content.trim().toLocaleLowerCase('pt-BR') !== 'alexa ativar modo branquelo dos zoi azul') return;
+    if (message.content.trim().toLocaleLowerCase('pt-BR') !== 'alexa ativar modo gojo') return;
 
     const member = await message.guild.members.fetch(message.author.id);
     if (!member.roles.cache.has(GOJO_ROLE_ID)) return;
@@ -4156,4 +4156,5 @@ client.on('messageCreate', async message => {
   }
 });
 
-/* ==============
+/* =========================
+   INI
