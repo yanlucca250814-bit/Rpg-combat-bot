@@ -60,6 +60,7 @@ const santaBossAttacks = new Map();
 const santaBossPlayerCooldowns = new Map();
 let robberyEventEndsAt = 0;
 let robberyEventTimer = null;
+const robberyPlayerCooldowns = new Map();
 
 if (!TOKEN) throw new Error('Falta DISCORD_TOKEN');
 if (!CLIENT_ID) throw new Error('Falta CLIENT_ID');
@@ -2427,7 +2428,7 @@ client.once('ready', () => {
     } catch (error) {
       console.error('Erro ao iniciar evento de roubo:', error);
     }
-  }, 2 * 60 * 60 * 1000);
+  }, 6 * 60 * 60 * 1000);
 });
 
 /* =========================
@@ -3521,6 +3522,19 @@ client.on('interactionCreate', async interaction => {
           });
         }
 
+        const now = Date.now();
+        const nextRobberyAt = robberyPlayerCooldowns.get(actor) || 0;
+        if (now < nextRobberyAt) {
+          const secondsLeft = Math.ceil((nextRobberyAt - now) / 1000);
+          return interaction.reply({
+            content: `⏳ Você precisa esperar **${secondsLeft} segundo(s)** para roubar outro móvel.`,
+            ephemeral: true,
+          });
+        }
+
+        // Cada jogador pode roubar apenas um móvel a cada 10 segundos.
+        robberyPlayerCooldowns.set(actor, now + 10000);
+
         const rolls = Math.random() * 100;
         let object;
         let value;
@@ -4142,22 +4156,4 @@ client.on('messageCreate', async message => {
   }
 });
 
-/* =========================
-   INICIALIZAÇÃO
-========================= */
-
-async function start() {
-  await initDatabase();
-  await registerCommands();
-  await client.login(TOKEN);
-}
-
-start().catch(error => {
-  console.error('Erro ao iniciar o bot:', error);
-  process.exit(1);
-});
-
-process.on('SIGTERM', async () => {
-  await pool.end().catch(() => {});
-  process.exit(0);
-});
+/* ==============
