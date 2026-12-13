@@ -17,6 +17,7 @@ const GUILD_ID = process.env.GUILD_ID;
 const DATABASE_URL = process.env.DATABASE_URL;
 
 const DEAD_ROLE_ID = '1581064537472368831';
+const GOJO_ROLE_ID = '1581465903856615555';
 const CEMETERY_CHANNEL_ID = '1581060347685634139';
 const ADMIN_USER_IDS = [
   '1317905202623414363',
@@ -75,7 +76,11 @@ const pool = new Pool({
 });
 
 const client = new Client({
-  intents: [GatewayIntentBits.Guilds],
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent,
+  ],
 });
 
 const MAX_HP = 100;
@@ -2038,6 +2043,19 @@ const commands = [
     ),
 
   new SlashCommandBuilder()
+    .setName('vazio')
+    .setDescription('Técnica amaldiçoada do Satoro Gojo.')
+    .addSubcommand(sub =>
+      sub.setName('roxo')
+        .setDescription('Usa o Vazio Roxo para eliminar um jogador.')
+        .addUserOption(o =>
+          o.setName('alvo')
+            .setDescription('Jogador que será atingido.')
+            .setRequired(true)
+        )
+    ),
+
+  new SlashCommandBuilder()
     .setName('parry')
     .setDescription('Abre as opções de defesa do combate.'),
 
@@ -2246,6 +2264,27 @@ client.on('interactionCreate', async interaction => {
   try {
     if (interaction.isChatInputCommand()) {
       const actor = interaction.user.id;
+
+      if (interaction.commandName === 'vazio') {
+        if (!interaction.guild) {
+          return interaction.reply({ content: 'Esse comando só pode ser usado dentro do servidor.', ephemeral: true });
+        }
+
+        const member = await interaction.guild.members.fetch(actor);
+        if (!member.roles.cache.has(GOJO_ROLE_ID)) {
+          return interaction.reply({ content: '❌ Você precisa do cargo Satoro Gojo para usar o Vazio Roxo.', ephemeral: true });
+        }
+
+        const target = interaction.options.getUser('alvo', true);
+        if (target.bot || target.id === actor) {
+          return interaction.reply({ content: 'Escolha outro jogador como alvo.', ephemeral: true });
+        }
+
+        await interaction.deferReply();
+        await ensurePlayer(target.id);
+        await markDead(interaction.guildId, target.id, actor);
+        return interaction.editReply(`💜 <@${target.id}> foi brutalmente moggado.`);
+      }
 
       if (interaction.commandName === 'xp') {
         if (!ADMIN_USER_IDS.includes(actor)) {
@@ -3808,6 +3847,20 @@ client.on('interactionCreate', async interaction => {
         content: error.message || 'Ocorreu um erro ao executar essa ação.',
       }).catch(() => {});
     }
+  }
+});
+
+client.on('messageCreate', async message => {
+  try {
+    if (!message.guild || message.author.bot) return;
+    if (message.content.trim().toLocaleLowerCase('pt-BR') !== 'alexa ativar modo branquelo dos zoi azul') return;
+
+    const member = await message.guild.members.fetch(message.author.id);
+    if (!member.roles.cache.has(GOJO_ROLE_ID)) return;
+
+    await message.reply('modo satoro gozo ativado');
+  } catch (error) {
+    console.error('Erro no modo Satoro Gojo:', error);
   }
 });
 
