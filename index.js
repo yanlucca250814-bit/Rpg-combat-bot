@@ -156,6 +156,12 @@ const playersInBuckshot = new Map();
 // Minigame recreativo /caos (independente do RPG principal).
 const chaosGames = new Map();
 let nextChaosId = 1;
+
+// Comando recreativo /atacar: placar e cooldown independentes do RPG.
+const atacarCooldowns = new Map();
+const atacarScores = new Map();
+const ATACAR_CHANNEL_ID = '1582060848908607558';
+const ATACAR_COOLDOWN_MS = 60 * 1000;
 const CHAOS_MAX_PLAYERS = 10;
 const CHAOS_TURN_MS = 20000;
 
@@ -2388,6 +2394,10 @@ const commands = [
     .addIntegerOption(o => o.setName('quantidade').setDescription('Quantidade.').setMinValue(1).setMaxValue(10000).setRequired(true)),
 
   new SlashCommandBuilder()
+    .setName('atacar')
+    .setDescription('Entra numa pegadinha fictícia de torres e roleta da sorte.') ,
+
+  new SlashCommandBuilder()
     .setName('caos')
     .setDescription('Jogue a Arena do Caos com outros membros (minigame recreativo).')
     .addSubcommand(sub => sub.setName('iniciar').setDescription('Cria uma sala para até 10 jogadores.'))
@@ -2446,6 +2456,38 @@ client.on('interactionCreate', async interaction => {
   try {
     if (interaction.isChatInputCommand()) {
       const actor = interaction.user.id;
+
+      if (interaction.commandName === 'atacar') {
+        if (!interaction.guild) {
+          return interaction.reply({ content: 'Esse comando só pode ser usado dentro do servidor.', ephemeral: true });
+        }
+        if (interaction.channelId !== ATACAR_CHANNEL_ID) {
+          return interaction.reply({ content: '⛔ Esse comando só funciona no canal <#' + ATACAR_CHANNEL_ID + '>.', ephemeral: true });
+        }
+
+        const now = Date.now();
+        const nextUse = atacarCooldowns.get(actor) || 0;
+        if (now < nextUse) {
+          const secondsLeft = Math.ceil((nextUse - now) / 1000);
+          return interaction.reply({ content: `⏳ Espera **${secondsLeft}s** para usar /atacar novamente.`, ephemeral: true });
+        }
+        atacarCooldowns.set(actor, now + ATACAR_COOLDOWN_MS);
+
+        const score = atacarScores.get(actor) || { survived: 0, eliminated: 0 };
+        const survived = Math.random() < 0.5;
+        if (survived) score.survived += 1;
+        else score.eliminated += 1;
+        atacarScores.set(actor, score);
+
+        const towerArt = '🏢　　　　🏢\n🏢　　　　🏢\n🏢　　　　🏢';
+        const outcome = survived
+          ? '🍀 **VOCÊ TEVE SORTE!** A pegadinha era de desenho animado e você escapou ileso.'
+          : '💥 **AS TORRES DE BLOCOS DESMORONARAM!** Você foi eliminado desta rodada fictícia. 💀';
+
+        return interaction.reply({
+          content: `🏙️ **NOVA YORK — TESTE DE SORTE**\n\n${towerArt}\n\n${outcome}\n\n📊 **Seu placar:**\n🍀 Sobreviveu: **${score.survived}** | 💀 Eliminado: **${score.eliminated}**\n\n⏳ Próxima tentativa em 60 segundos.`,
+        });
+      }
 
       if (interaction.commandName === 'caos') {
         if (!interaction.guild) {
@@ -4062,152 +4104,3 @@ client.on('interactionCreate', async interaction => {
             defenderDamage = 15;
             result = '🔴 Parry falhou! Você recebeu 15 de dano.';
           }
-        } else if (defense === 'escudo') {
-          if (roll <= 50) {
-            result = '🟢 Escudo bem-sucedido! Ataque bloqueado.';
-
-            if (Math.random() < 0.20) {
-              stunned.set(attacker, Date.now() + 30000);
-              stunnedAttacker = true;
-            }
-          } else {
-            defenderDamage = 10;
-            result = '🔴 Escudo quebrou! Você recebeu 10 de dano.';
-          }
-        } else {
-          if (roll <= 34) {
-            result = '🟢 Esquiva bem-sucedida! Você evitou o dano.';
-          } else if (roll <= 67) {
-            defenderDamage = 5;
-            result = '🟡 Esquiva mal sucedida! Você recebeu 5 de dano.';
-          } else {
-            defenderDamage = 10;
-            result = '🔴 Esquiva falhou! Você recebeu 10 de dano.';
-          }
-        }
-
-        if (defenderDamage > 0) {
-          const boosted = await getOutgoingDamage(attacker, defenderDamage);
-          await takeDamage(combat.guildId, defender, boosted, attacker);
-        }
-
-        if (attackerDamage > 0) {
-          await takeDamage(
-            combat.guildId,
-            attacker,
-            await getOutgoingDamage(defender, attackerDamage),
-            defender
-          );
-        }
-
-        const [defenderHP, attackerHP] = await Promise.all([
-          getHP(defender),
-          getHP(attacker),
-        ]);
-
-        let xpWinnerMessage = '';
-
-        if (defenderHP === 0 && attackerHP > 0) {
-          const reward = await addXP(attacker, XP_PER_WIN);
-
-          xpWinnerMessage =
-            `\n🏆 <@${attacker}> venceu e recebeu **${XP_PER_WIN} XP**!` +
-            ` Nível: **${reward.level}**.`;
-        } else if (attackerHP === 0 && defenderHP > 0) {
-          const reward = await addXP(defender, XP_PER_WIN);
-
-          xpWinnerMessage =
-            `\n🏆 <@${defender}> venceu e recebeu **${XP_PER_WIN} XP**!` +
-            ` Nível: **${reward.level}**.`;
-        }
-
-        result +=
-          `\n\n❤️ <@${defender}>: **${defenderHP}/${MAX_HP} HP**` +
-          `\n❤️ <@${attacker}>: **${attackerHP}/${MAX_HP} HP**`;
-
-        result += xpWinnerMessage;
-
-        if (stunnedAttacker) {
-          result += '\n💫 O atacante ficou atordoado por 30 segundos e não poderá usar Parry!';
-        }
-
-        if (defenderHP === 0) {
-          result += `\n💀 <@${defender}> morreu e recebeu o cargo morto!`;
-        }
-
-        if (attackerHP === 0) {
-          result += `\n💀 <@${attacker}> morreu e recebeu o cargo morto!`;
-        }
-
-        await interaction.editReply({
-          content: result,
-          components: [],
-        });
-      } catch (error) {
-        console.error('Erro ao resolver defesa:', error);
-
-        await interaction.editReply({
-          content: 'Ocorreu um erro ao resolver o combate. Avise um administrador.',
-          components: [],
-        }).catch(() => {});
-      } finally {
-        release(combat);
-      }
-    }
-  } catch (error) {
-    console.error('Erro na interação:', error);
-
-    if (
-      interaction.isRepliable() &&
-      !interaction.replied &&
-      !interaction.deferred
-    ) {
-      await interaction.reply({
-        content: error.message || 'Ocorreu um erro ao executar essa ação.',
-        ephemeral: true,
-      }).catch(() => {});
-    } else if (
-      interaction.isRepliable() &&
-      interaction.deferred &&
-      !interaction.replied
-    ) {
-      await interaction.editReply({
-        content: error.message || 'Ocorreu um erro ao executar essa ação.',
-      }).catch(() => {});
-    }
-  }
-});
-
-client.on('messageCreate', async message => {
-  try {
-    if (!message.guild || message.author.bot) return;
-    if (message.content.trim().toLocaleLowerCase('pt-BR') !== 'alexa ativar modo gojo') return;
-
-    const member = await message.guild.members.fetch(message.author.id);
-    if (!member.roles.cache.has(GOJO_ROLE_ID)) return;
-
-    await message.reply('modo satoro gozo ativado');
-  } catch (error) {
-    console.error('Erro no modo Satoro Gojo:', error);
-  }
-});
-
-/* =========================
-   INICIALIZAÇÃO
-========================= */
-
-async function start() {
-  await initDatabase();
-  await registerCommands();
-  await client.login(TOKEN);
-}
-
-start().catch(error => {
-  console.error('Erro ao iniciar o bot:', error);
-  process.exit(1);
-});
-
-process.on('SIGTERM', async () => {
-  await pool.end().catch(() => {});
-  process.exit(0);
-});
