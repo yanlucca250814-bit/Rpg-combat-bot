@@ -4122,4 +4122,92 @@ client.on('interactionCreate', async interaction => {
         }
 
         result +=
-          `\n\n❤️ <@${defender}>:
+          `\n\n❤️ <@${defender}>: **${defenderHP}/${MAX_HP} HP**` +
+          `\n❤️ <@${attacker}>: **${attackerHP}/${MAX_HP} HP**`;
+
+        result += xpWinnerMessage;
+
+        if (stunnedAttacker) {
+          result += '\n💫 O atacante ficou atordoado por 30 segundos e não poderá usar Parry!';
+        }
+
+        if (defenderHP === 0) {
+          result += `\n💀 <@${defender}> morreu e recebeu o cargo morto!`;
+        }
+
+        if (attackerHP === 0) {
+          result += `\n💀 <@${attacker}> morreu e recebeu o cargo morto!`;
+        }
+
+        await interaction.editReply({
+          content: result,
+          components: [],
+        });
+      } catch (error) {
+        console.error('Erro ao resolver defesa:', error);
+
+        await interaction.editReply({
+          content: 'Ocorreu um erro ao resolver o combate. Avise um administrador.',
+          components: [],
+        }).catch(() => {});
+      } finally {
+        release(combat);
+      }
+    }
+  } catch (error) {
+    console.error('Erro na interação:', error);
+
+    if (
+      interaction.isRepliable() &&
+      !interaction.replied &&
+      !interaction.deferred
+    ) {
+      await interaction.reply({
+        content: error.message || 'Ocorreu um erro ao executar essa ação.',
+        ephemeral: true,
+      }).catch(() => {});
+    } else if (
+      interaction.isRepliable() &&
+      interaction.deferred &&
+      !interaction.replied
+    ) {
+      await interaction.editReply({
+        content: error.message || 'Ocorreu um erro ao executar essa ação.',
+      }).catch(() => {});
+    }
+  }
+});
+
+client.on('messageCreate', async message => {
+  try {
+    if (!message.guild || message.author.bot) return;
+    if (message.content.trim().toLocaleLowerCase('pt-BR') !== 'alexa ativar modo gojo') return;
+
+    const member = await message.guild.members.fetch(message.author.id);
+    if (!member.roles.cache.has(GOJO_ROLE_ID)) return;
+
+    await message.reply('modo satoro gozo ativado');
+  } catch (error) {
+    console.error('Erro no modo Satoro Gojo:', error);
+  }
+});
+
+/* =========================
+   INICIALIZAÇÃO
+========================= */
+
+async function start() {
+  await initDatabase();
+  await registerCommands();
+  await client.login(TOKEN);
+}
+
+start().catch(error => {
+  console.error('Erro ao iniciar o bot:', error);
+  process.exit(1);
+});
+
+process.on('SIGTERM', async () => {
+  await pool.end().catch(() => {});
+  process.exit(0);
+});
