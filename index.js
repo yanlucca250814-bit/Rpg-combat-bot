@@ -2106,11 +2106,19 @@ function chaosActionButtons(game, disabled = false) {
   )];
 }
 
-async function finishChaosGame(game, winnerId = null, reason = '') {
+function cleanupChaosGame(game) {
   if (game.timer) clearTimeout(game.timer);
   if (game.nextTimer) clearTimeout(game.nextTimer);
+  game.timer = null;
+  game.nextTimer = null;
   game.phase = 'finished';
-  chaosGames.delete(game.guildId);
+  // Só remove a partida atual; não apaga uma partida nova criada depois.
+  if (chaosGames.get(game.guildId) === game) chaosGames.delete(game.guildId);
+}
+
+async function finishChaosGame(game, winnerId = null, reason = '') {
+  if (!game || game.phase === 'finished') return;
+  cleanupChaosGame(game);
   const ending = winnerId
     ? `🏆 **<@${winnerId}> venceu a Arena do Caos!**`
     : '💥 **A Arena do Caos terminou sem vencedor!**';
@@ -2156,13 +2164,12 @@ async function resolveChaosRound(game) {
   game.results = [];
 
   if (game.alive.length <= 1) {
-    if (game.timer) clearTimeout(game.timer);
-    game.phase = 'finished';
-    chaosGames.delete(game.guildId);
+    const winnerId = game.alive[0] || null;
+    cleanupChaosGame(game);
     await game.message.edit({
-      content: `🌪️ **FIM DA ARENA DO CAOS — RODADA ${game.round}**\n**${game.event.name}**\n\n${summary}\n\n${game.alive.length === 1 ? `🏆 **<@${game.alive[0]}> venceu e foi o último sobrevivente!**` : '💥 Ninguém sobreviveu.'}\n\nUse **/caos iniciar** para criar outra sala.`,
+      content: `🌪️ **FIM DA ARENA DO CAOS — RODADA ${game.round}**\n**${game.event.name}**\n\n${summary}\n\n${winnerId ? `🏆 **<@${winnerId}> venceu e foi o último sobrevivente!**` : '💥 Ninguém sobreviveu.'}\n\nUse **/caos iniciar** para criar outra sala.`,
       components: [],
-    }).catch(() => {});
+    }).catch(error => console.error('Erro ao finalizar rodada do Caos:', error));
     return;
   }
 
@@ -2457,8 +2464,15 @@ client.on('interactionCreate', async interaction => {
             phase: 'lobby', message: null, timer: null, nextTimer: null, event: null,
           };
           chaosGames.set(interaction.guildId, newGame);
-          await interaction.reply({ content: chaosLobbyText(newGame) });
-          newGame.message = await interaction.fetchReply();
+          // A sala é uma mensagem normal do canal, separada da resposta efêmera do slash.
+          await interaction.reply({ content: '✅ Sala do Caos criada! A mensagem da sala está logo abaixo.', ephemeral: true });
+          try {
+            newGame.message = await interaction.channel.send({ content: chaosLobbyText(newGame) });
+          } catch (error) {
+            cleanupChaosGame(newGame);
+            console.error('Erro ao criar mensagem da sala do Caos:', error);
+            return;
+          }
           return;
         }
 
@@ -2467,26 +2481,48 @@ client.on('interactionCreate', async interaction => {
         }
 
         if (sub === 'entrar') {
-          if (game.phase !== 'lobby') return interaction.reply({ content: 'A partida já começou. Você não pode entrar agora.', ephemeral: true });
+          if (game.phase !== 'lobby') return interaction.reply({ content: 'A partida já começou. Não é possível entrar agora.', ephemeral: true });
           if (game.players.includes(actor)) return interaction.reply({ content: 'Você já está na sala!', ephemeral: true });
           if (game.players.length >= CHAOS_MAX_PLAYERS) return interaction.reply({ content: 'A sala está cheia! O limite é de 10 jogadores.', ephemeral: true });
           game.players.push(actor);
-          await game.message.edit({ content: chaosLobbyText(game) });
+          try {
+            await game.message.edit({ content: chaosLobbyText(game) });
+          } catch (error) {
+            game.players = game.players.filter(id => id !== actor);
+            console.error('Erro ao atualizar sala do Caos após entrada:', error);
+            return interaction.reply({ content: 'Não consegui atualizar a mensagem da sala. Tente novamente.', ephemeral: true });
+          }
           return interaction.reply({ content: '✅ Você entrou na Arena do Caos!', ephemeral: true });
         }
 
         if (sub === 'sair') {
-          if (game.phase !== 'lobby') return interaction.reply({ content: 'Você só pode sair antes de a partida começar.', ephemeral: true });
-          if (!game.players.includes(actor)) return interaction.reply({ content: 'Você não está nessa sala.', ephemeral: true });
-          game.players = game.players.filter(id => id !== actor);
-          if (game.players.length === 0) {
-            chaosGames.delete(interaction.guildId);
-            await game.message.edit({ content: '🌪️ A sala do Caos foi cancelada porque todos saíram.', components: [] });
-          } else {
-            if (game.hostId === actor) game.hostId = game.players[0];
-            await game.message.edit({ content: chaosLobbyText(game) });
+          if (!game.players.includes(actor) && !game.alive.includes(actor)) {
+            return interaction.reply({ content: 'Você não está participando dessa partida.', ephemeral: true });
           }
-          return interaction.reply({ content: 'Você saiu da sala do Caos.', ephemeral: true });
+          if (game.phase === 'lobby') {
+            game.players = game.players.filter(id => id !== actor);
+            if (game.players.length === 0) {
+              cleanupChaosGame(game);
+              await game.message.edit({ content: '🌪️ A sala do Caos foi cancelada porque todos saíram.', components: [] }).catch(() => {});
+            } else {
+              if (game.hostId === actor) game.hostId = game.players[0];
+              await game.message.edit({ content: chaosLobbyText(game) }).catch(error => console.error('Erro ao atualizar sala após saída:', error));
+            }
+          } else if (game.phase === 'choosing' || game.phase === 'between' || game.phase === 'resolving' || game.phase === 'starting') {
+            game.players = game.players.filter(id => id !== actor);
+            game.alive = game.alive.filter(id => id !== actor);
+            game.choices.delete(actor);
+            if (game.alive.length <= 1) {
+              await finishChaosGame(game, game.alive[0] || null, 'A partida foi encerrada após um jogador sair.');
+            } else if (game.phase === 'choosing' && game.choices.size >= game.alive.length) {
+              await resolveChaosRound(game);
+            } else if (game.phase === 'choosing') {
+              await game.message.edit({ content: chaosRoundText(game, `🚪 <@${actor}> saiu da partida.`), components: chaosActionButtons(game) }).catch(() => {});
+            }
+          } else {
+            return interaction.reply({ content: 'Não foi possível sair neste momento. Tente novamente.', ephemeral: true });
+          }
+          return interaction.reply({ content: 'Você saiu da Arena do Caos.', ephemeral: true });
         }
 
         if (sub === 'comecar') {
@@ -4086,92 +4122,4 @@ client.on('interactionCreate', async interaction => {
         }
 
         result +=
-          `\n\n❤️ <@${defender}>: **${defenderHP}/${MAX_HP} HP**` +
-          `\n❤️ <@${attacker}>: **${attackerHP}/${MAX_HP} HP**`;
-
-        result += xpWinnerMessage;
-
-        if (stunnedAttacker) {
-          result += '\n💫 O atacante ficou atordoado por 30 segundos e não poderá usar Parry!';
-        }
-
-        if (defenderHP === 0) {
-          result += `\n💀 <@${defender}> morreu e recebeu o cargo morto!`;
-        }
-
-        if (attackerHP === 0) {
-          result += `\n💀 <@${attacker}> morreu e recebeu o cargo morto!`;
-        }
-
-        await interaction.editReply({
-          content: result,
-          components: [],
-        });
-      } catch (error) {
-        console.error('Erro ao resolver defesa:', error);
-
-        await interaction.editReply({
-          content: 'Ocorreu um erro ao resolver o combate. Avise um administrador.',
-          components: [],
-        }).catch(() => {});
-      } finally {
-        release(combat);
-      }
-    }
-  } catch (error) {
-    console.error('Erro na interação:', error);
-
-    if (
-      interaction.isRepliable() &&
-      !interaction.replied &&
-      !interaction.deferred
-    ) {
-      await interaction.reply({
-        content: error.message || 'Ocorreu um erro ao executar essa ação.',
-        ephemeral: true,
-      }).catch(() => {});
-    } else if (
-      interaction.isRepliable() &&
-      interaction.deferred &&
-      !interaction.replied
-    ) {
-      await interaction.editReply({
-        content: error.message || 'Ocorreu um erro ao executar essa ação.',
-      }).catch(() => {});
-    }
-  }
-});
-
-client.on('messageCreate', async message => {
-  try {
-    if (!message.guild || message.author.bot) return;
-    if (message.content.trim().toLocaleLowerCase('pt-BR') !== 'alexa ativar modo gojo') return;
-
-    const member = await message.guild.members.fetch(message.author.id);
-    if (!member.roles.cache.has(GOJO_ROLE_ID)) return;
-
-    await message.reply('modo satoro gozo ativado');
-  } catch (error) {
-    console.error('Erro no modo Satoro Gojo:', error);
-  }
-});
-
-/* =========================
-   INICIALIZAÇÃO
-========================= */
-
-async function start() {
-  await initDatabase();
-  await registerCommands();
-  await client.login(TOKEN);
-}
-
-start().catch(error => {
-  console.error('Erro ao iniciar o bot:', error);
-  process.exit(1);
-});
-
-process.on('SIGTERM', async () => {
-  await pool.end().catch(() => {});
-  process.exit(0);
-});
+          `\n\n❤️ <@${defender}>:
