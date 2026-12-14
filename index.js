@@ -4104,3 +4104,152 @@ client.on('interactionCreate', async interaction => {
             defenderDamage = 15;
             result = '🔴 Parry falhou! Você recebeu 15 de dano.';
           }
+        } else if (defense === 'escudo') {
+          if (roll <= 50) {
+            result = '🟢 Escudo bem-sucedido! Ataque bloqueado.';
+
+            if (Math.random() < 0.20) {
+              stunned.set(attacker, Date.now() + 30000);
+              stunnedAttacker = true;
+            }
+          } else {
+            defenderDamage = 10;
+            result = '🔴 Escudo quebrou! Você recebeu 10 de dano.';
+          }
+        } else {
+          if (roll <= 34) {
+            result = '🟢 Esquiva bem-sucedida! Você evitou o dano.';
+          } else if (roll <= 67) {
+            defenderDamage = 5;
+            result = '🟡 Esquiva mal sucedida! Você recebeu 5 de dano.';
+          } else {
+            defenderDamage = 10;
+            result = '🔴 Esquiva falhou! Você recebeu 10 de dano.';
+          }
+        }
+
+        if (defenderDamage > 0) {
+          const boosted = await getOutgoingDamage(attacker, defenderDamage);
+          await takeDamage(combat.guildId, defender, boosted, attacker);
+        }
+
+        if (attackerDamage > 0) {
+          await takeDamage(
+            combat.guildId,
+            attacker,
+            await getOutgoingDamage(defender, attackerDamage),
+            defender
+          );
+        }
+
+        const [defenderHP, attackerHP] = await Promise.all([
+          getHP(defender),
+          getHP(attacker),
+        ]);
+
+        let xpWinnerMessage = '';
+
+        if (defenderHP === 0 && attackerHP > 0) {
+          const reward = await addXP(attacker, XP_PER_WIN);
+
+          xpWinnerMessage =
+            `\n🏆 <@${attacker}> venceu e recebeu **${XP_PER_WIN} XP**!` +
+            ` Nível: **${reward.level}**.`;
+        } else if (attackerHP === 0 && defenderHP > 0) {
+          const reward = await addXP(defender, XP_PER_WIN);
+
+          xpWinnerMessage =
+            `\n🏆 <@${defender}> venceu e recebeu **${XP_PER_WIN} XP**!` +
+            ` Nível: **${reward.level}**.`;
+        }
+
+        result +=
+          `\n\n❤️ <@${defender}>: **${defenderHP}/${MAX_HP} HP**` +
+          `\n❤️ <@${attacker}>: **${attackerHP}/${MAX_HP} HP**`;
+
+        result += xpWinnerMessage;
+
+        if (stunnedAttacker) {
+          result += '\n💫 O atacante ficou atordoado por 30 segundos e não poderá usar Parry!';
+        }
+
+        if (defenderHP === 0) {
+          result += `\n💀 <@${defender}> morreu e recebeu o cargo morto!`;
+        }
+
+        if (attackerHP === 0) {
+          result += `\n💀 <@${attacker}> morreu e recebeu o cargo morto!`;
+        }
+
+        await interaction.editReply({
+          content: result,
+          components: [],
+        });
+      } catch (error) {
+        console.error('Erro ao resolver defesa:', error);
+
+        await interaction.editReply({
+          content: 'Ocorreu um erro ao resolver o combate. Avise um administrador.',
+          components: [],
+        }).catch(() => {});
+      } finally {
+        release(combat);
+      }
+    }
+  } catch (error) {
+    console.error('Erro na interação:', error);
+
+    if (
+      interaction.isRepliable() &&
+      !interaction.replied &&
+      !interaction.deferred
+    ) {
+      await interaction.reply({
+        content: error.message || 'Ocorreu um erro ao executar essa ação.',
+        ephemeral: true,
+      }).catch(() => {});
+    } else if (
+      interaction.isRepliable() &&
+      interaction.deferred &&
+      !interaction.replied
+    ) {
+      await interaction.editReply({
+        content: error.message || 'Ocorreu um erro ao executar essa ação.',
+      }).catch(() => {});
+    }
+  }
+});
+
+client.on('messageCreate', async message => {
+  try {
+    if (!message.guild || message.author.bot) return;
+    if (message.content.trim().toLocaleLowerCase('pt-BR') !== 'alexa ativar modo gojo') return;
+
+    const member = await message.guild.members.fetch(message.author.id);
+    if (!member.roles.cache.has(GOJO_ROLE_ID)) return;
+
+    await message.reply('modo satoro gozo ativado');
+  } catch (error) {
+    console.error('Erro no modo Satoro Gojo:', error);
+  }
+});
+
+/* =========================
+   INICIALIZAÇÃO
+========================= */
+
+async function start() {
+  await initDatabase();
+  await registerCommands();
+  await client.login(TOKEN);
+}
+
+start().catch(error => {
+  console.error('Erro ao iniciar o bot:', error);
+  process.exit(1);
+});
+
+process.on('SIGTERM', async () => {
+  await pool.end().catch(() => {});
+  process.exit(0);
+});
